@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-label="WooCommerce Code Snippets">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="55%" stop-color="#1E1B4B"/>
+      <stop offset="100%" stop-color="#0F2942"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#A78BFA"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#334155" stroke-width="0.8"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="300" rx="16" fill="url(#bg)"/>
+  <rect width="1200" height="300" rx="16" fill="url(#grid)" opacity="0.35"/>
+  <rect x="0" y="0" width="1200" height="5" rx="2" fill="url(#accent)"/>
+
+  <g transform="translate(64, 68)">
+    <rect width="88" height="88" rx="20" fill="#1E293B" stroke="#A78BFA" stroke-opacity="0.55" stroke-width="1.5"/>
+    <text x="44" y="54" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="28" font-weight="700" fill="#A78BFA">{ }</text>
+  </g>
+
+  <text x="180" y="108" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="40" font-weight="800" fill="#F8FAFC" letter-spacing="-0.5">
+    WooCommerce Code Snippets
+  </text>
+  <text x="180" y="146" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18.5" fill="#CBD5E1">
+    Production-hardened, self-contained PHP &amp; WP-CLI utilities for WooCommerce maintenance, SEO &amp; operations.
+  </text>
+
+  <g transform="translate(180, 182)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600">
+    <rect x="0" y="0" width="196" height="36" rx="18" fill="#1E1B4B" stroke="#A78BFA" stroke-opacity="0.55"/>
+    <circle cx="20" cy="18" r="4.5" fill="#A78BFA"/>
+    <text x="34" y="23" fill="#EDE9FE">Dry-Run First Safety</text>
+
+    <rect x="212" y="0" width="214" height="36" rx="18" fill="#0F2942" stroke="#38BDF8" stroke-opacity="0.5"/>
+    <circle cx="232" cy="18" r="4.5" fill="#38BDF8"/>
+    <text x="246" y="23" fill="#E0F2FE">CSRF &amp; Cap Protected</text>
+
+    <rect x="442" y="0" width="206" height="36" rx="18" fill="#062E25" stroke="#34D399" stroke-opacity="0.5"/>
+    <circle cx="462" cy="18" r="4.5" fill="#34D399"/>
+    <text x="476" y="23" fill="#D1FAE5">Zero Dependencies</text>
+  </g>
+
+  <g transform="translate(180, 246)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#94A3B8">
+    <text x="0" y="14">WPCODE / CODE SNIPPETS READY</text>
+    <text x="244" y="14">&#x2022;</text>
+    <text x="266" y="14">WP-CLI COMPANIONS</text>
+    <text x="424" y="14">&#x2022;</text>
+    <text x="446" y="14">CI LINTED PHP 8.0&#x2013;8.4</text>
+  </g>
+</svg>

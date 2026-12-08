@@ -1,0 +1,63 @@
+<p align="center">
+  <img src="docs/assets/hero-banner.svg" alt="WooCommerce Code Snippets" width="100%" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/lugosidomotor/woocommerce-code-snippets/actions/workflows/ci.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/lugosidomotor/woocommerce-code-snippets/ci.yml?style=flat-square&label=CI" alt="CI Status" />
+  </a>
+  <img src="https://img.shields.io/badge/PHP-8.0%E2%80%938.4-777BB4?style=flat-square" alt="PHP 8.0-8.4" />
+  <img src="https://img.shields.io/badge/WooCommerce-7.0%2B-96588A?style=flat-square" alt="WooCommerce 7.0+" />
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-GPL--2.0--or--later-10B981?style=flat-square" alt="License GPL-2.0-or-later" />
+  </a>
+</p>
+
+<p align="center">
+  <strong>Curated, production-hardened PHP &amp; WP-CLI snippets for WooCommerce store maintenance, SEO hygiene, and operations.</strong><br/>
+  Every snippet lives in its own documented folder, defaults to safe read-only <strong>Dry-Run</strong> mode, and avoids common WordPress/WooCommerce pitfalls.
+</p>
+
+---
+
+## Snippet Catalog
+
+| Snippet | Category | Summary | Docs |
+| :--- | :--- | :--- | :--- |
+| [`clean-empty-product-categories`](snippets/clean-empty-product-categories/) | SEO / Taxonomy Hygiene | Safely finds and deletes **truly empty** `product_cat` terms by querying `wp_term_relationships` + `wp_posts` directly (avoiding WooCommerce's misleading `$term->count` trap), protecting draft/private products, parent categories with active children, and `default_product_cat`. | [README](snippets/clean-empty-product-categories/README.md) |
+
+---
+
+## Design & Safety Standards
+
+Every snippet added to this repository follows strict production-safety rules:
+
+1. **Dry-Run first, explicit POST + Nonce to mutate** — Read-only inspection happens via `GET`; destructive actions require `POST`, `wp_verify_nonce()`, and `current_user_can( 'manage_woocommerce' )` so browser prefetching or links can never trigger unintended writes.
+2. **Database truth over cached counters** — Never trust WooCommerce's filtered `$term->count` or stale transients when deciding whether to delete data.
+3. **Zero external dependencies** — Drop directly into **WPCode**, **Code Snippets**, a temporary `mu-plugin`, or run via **WP-CLI**.
+4. **CI-verified across PHP 8.0–8.4** — Every push and pull request lints all `.php` and `.sh` files via [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+
+---
+
+## How to Use a Snippet
+
+### Option A: WPCode / Code Snippets Plugin (No SSH required)
+1. Open the snippet folder under `snippets/<snippet-name>/` and read its `README.md`.
+2. In WordPress Admin, open **Code Snippets → Add New** (or **WPCode → Add Snippet → Add Your Custom Code (PHP Snippet)**).
+3. Paste the contents of `snippet.php`, activate it, run the documented workflow, and **deactivate/remove** one-time maintenance snippets immediately after completion.
+
+### Option B: WP-CLI (SSH / VPS / Hostinger)
+Many snippets include a `wp-cli.sh` companion script with built-in dry-run preview and `wp db export` backup instructions.
+
+---
+
+## Related Open-Source WooCommerce Plugins
+
+- [**XML Feeds for WooCommerce**](https://github.com/lugosidomotor/xml-feeds-woocommerce) — Zero-dependency static XML feed generator for Google Merchant Center, Meta/Facebook Catalog (with local WebP→JPEG cache), and Árukereső.
+- [**Barion Full Pixel for WooCommerce**](https://github.com/lugosidomotor/barion-full-pixel-woocommerce) — Lightweight GDPR-gated Full Barion Pixel tracking for WooCommerce.
+
+---
+
+## License
+
+Licensed under the **GNU General Public License v2.0 or later** — see [LICENSE](LICENSE) for details.
