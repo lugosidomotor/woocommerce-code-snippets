@@ -22,6 +22,7 @@ install_file() { # source, name inside wp-content/mu-plugins
   dc exec -T wp chown www-data:www-data "/var/www/html/wp-content/mu-plugins/$2"
 }
 
+# shellcheck disable=SC2329  # invoked by the EXIT trap below
 cleanup() {
   if [[ "${KEEP:-0}" != "1" ]]; then
     dc down -v >/dev/null 2>&1 || true
@@ -61,4 +62,8 @@ install_file "${REPO}/snippets/redirect-deleted-products-to-category/snippet.php
 # Warm up (WooCommerce finishes its first-run tasks on the first requests).
 for _ in 1 2 3; do curl -s -o /dev/null -H 'Host: localhost:8089' "${URL}/" || true; done
 
-E2E_OUT="$(mktemp -d)" python3 test_suite.py
+OUT_DIR="$(mktemp -d)"
+status=0
+E2E_OUT="${OUT_DIR}" python3 test_suite.py || status=1
+E2E_OUT="${OUT_DIR}" python3 test_redirect.py || status=1
+exit "${status}"
