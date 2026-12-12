@@ -22,6 +22,12 @@ add_filter(
 		if ( $e2e_flag( 'break-import' ) && false !== strpos( $q, 'INSERT IGNORE INTO ' . $table ) ) {
 			return str_replace( 'INSERT IGNORE INTO', 'INSERT IGNORE INTO_BROKEN', $q );
 		}
+		if ( $e2e_flag( 'break-write' ) && false !== strpos( $q, 'INSERT INTO ' . $table ) && false !== strpos( $q, "'registry'" ) ) {
+			return str_replace( 'INSERT INTO', 'INSERT INTO_BROKEN', $q );
+		}
+		if ( $e2e_flag( 'break-target' ) && false !== strpos( $q, "meta_key = '_price'" ) && false !== strpos( $q, "post_type = 'product'" ) ) {
+			return $q . ' AND nonexistent_column = 1';
+		}
 		if ( $e2e_flag( 'break-schema' ) && preg_match( '/^\s*(CREATE|ALTER)\s+TABLE\s+`?' . preg_quote( $table, '/' ) . '/i', $q ) ) {
 			return 'CREATE TABLE_BROKEN x';
 		}
@@ -43,12 +49,14 @@ add_action(
 // Redirect snippet switches.
 add_filter( 'wc_deleted_product_redirect_heuristic', static fn ( $on ) => $e2e_flag( 'heuristic-off' ) ? false : $on );
 add_filter( 'wcdpr_stats_sample_rate', static fn () => 1 ); // Deterministic counters in tests.
+add_filter( 'wcdpr_stats_prune_rate', static fn () => 1 );
+add_filter( 'wcdpr_stats_max_urls', static fn () => 100 );
 add_filter( 'wcdpr_import_batch', static fn ( $n ) => $e2e_flag( 'import-small' ) ? 1 : $n );
 add_filter( 'pre_delete_post', static fn ( $r ) => $e2e_flag( 'block-delete' ) ? false : $r );
 
 // Slow, observable back-fill batches (to prove resumability and the lock).
 add_filter( 'wcdpr_backfill_batch', static fn ( $n ) => $e2e_flag( 'backfill-slow' ) ? 3 : $n );
-add_filter( 'wcdpr_backfill_seconds', static fn ( $s ) => $e2e_flag( 'backfill-slow' ) ? 0.01 : $s );
+add_filter( 'wcdpr_backfill_seconds', static fn ( $s ) => $e2e_flag( 'backfill-slow' ) ? 0.5 : $s );
 add_action(
 	'wcdpr_backfill_before_batch',
 	static function () use ( $e2e_flag ) {
