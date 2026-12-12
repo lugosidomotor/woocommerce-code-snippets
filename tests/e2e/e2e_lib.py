@@ -42,12 +42,19 @@ def flag(name, on):
     subprocess.run(COMPOSE + ["exec", "-T", "-u", "www-data", "wp", *action], check=True)
 
 
+class _SameHostRedirect(urllib.request.HTTPRedirectHandler):
+    """WordPress redirects to the site URL (localhost); keep talking to the same host so cookies apply."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return super().redirect_request(req, fp, code, msg, headers, newurl.replace(f"http://{SITE}", BASE))
+
+
 class Session:
     """A cookie-jar HTTP session (logged in or anonymous)."""
 
     def __init__(self):
         self.jar = http.cookiejar.CookieJar()
-        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar), _SameHostRedirect())
         self.jar.set_cookie(http.cookiejar.Cookie(0, "wordpress_test_cookie", "WP Cookie check", None, False, HOST, True, False, "/", True, False, None, False, None, None, {}))
 
     def req(self, path, data=None, headers=None, raw_body=None):

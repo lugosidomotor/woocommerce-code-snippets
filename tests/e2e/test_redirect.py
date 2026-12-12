@@ -1,18 +1,21 @@
 """End-to-end tests for redirect-deleted-products-to-category: historical heuristic, registry lifecycle,
-administrator redirects, import, marketing parameters, security, caching and failure handling.
-Runs after test_suite.py against the same disposable stack.
+administrator redirects and the redirect graph, import jobs, marketing parameters, security, caching,
+statistics and failure handling. Runs after test_suite.py against the same disposable stack.
 """
 import concurrent.futures
 import json
 import re
+import subprocess
 import sys
 import time
 import uuid
 
-from e2e_lib import Session, check, failures, flag, raw, registry_count, registry_row, wp, wp_eval
+from e2e_lib import COMPOSE, Session, check, failures, flag, raw, registry_count, registry_row, wp, wp_eval
 
 admin = Session()
 admin.login()
+TABLE = "{$wpdb->prefix}wc_deleted_product_urls"
+STATS = "{$wpdb->prefix}wc_deleted_product_url_stats"
 
 
 def expect(method, path, status, location=None, label="", headers=None, fragment=None):
@@ -23,14 +26,18 @@ def expect(method, path, status, location=None, label="", headers=None, fragment
     return st, loc, cc, hdrs
 
 
-def product(name, slug, cat_slugs, stock="instock", status="publish"):
+def product(name, slug, cat_slugs, stock="instock", status="publish", price="100"):
     ids = ",".join(f'(int) get_term_by("slug", "{c}", "product_cat")->term_id' for c in cat_slugs)
-    return int(wp_eval(f'$p = new WC_Product_Simple(); $p->set_name("{name}"); $p->set_slug("{slug}"); $p->set_regular_price("100"); $p->set_category_ids([{ids}]); $p->set_stock_status("{stock}"); $p->set_status("{status}"); echo $p->save();'))
+    return int(wp_eval(f'$p = new WC_Product_Simple(); $p->set_name("{name}"); $p->set_slug("{slug}"); $p->set_regular_price("{price}"); $p->set_category_ids([{ids}]); $p->set_stock_status("{stock}"); $p->set_status("{status}"); echo $p->save();'))
 
 
 def cat(name, slug, parent_slug=None):
     parent = f'(int) get_term_by("slug", "{parent_slug}", "product_cat")->term_id' if parent_slug else "0"
     return int(wp_eval(f'$r = wp_insert_term("{name}", "product_cat", ["slug" => "{slug}", "parent" => {parent}]); echo is_wp_error($r) ? get_term_by("slug", "{slug}", "product_cat")->term_id : $r["term_id"];'))
+
+
+def sql(query):
+    return json.loads(wp_eval(f'global $wpdb; echo wp_json_encode($wpdb->get_results("{query}", ARRAY_A));') or "[]")
 
 
 def settings(**changes):
@@ -53,6 +60,13 @@ def save_redirect(**fields):
     return body
 
 
+def row_action(path_query, do):
+    html = admin.admin_html(f"page=wc-deleted-product-urls&tab=redirects&q={path_query}", "wcdpr_row_action")
+    m = re.search(r"do=(?:enable|disable)(?:&amp;|&#038;)hash=([a-f0-9]{32})(?:&amp;|&#038;)_wpnonce=([a-f0-9]+)", html)
+    status, body = admin.req(f"/wp-admin/admin-post.php?action=wcdpr_row_action&do={do}&hash={m.group(1)}&_wpnonce={m.group(2)}")
+    return body
+
+
 # ------------------------------------------------------------------------------------------------
 # Fixtures: a separate category tree
 # ------------------------------------------------------------------------------------------------
@@ -64,18 +78,22 @@ cat("Hist elfogyott", "hist-oos", "hist")
 cat("Hist leszármazott", "hist-desc", "hist")
 cat("Hist leszármazott gyerek", "hist-desc-child", "hist-desc")
 cat("Hist törlendő", "hist-del", "hist")
+cat("Hist ár nélkül", "hist-noprice", "hist")
 ids = {
     "hk-a": product("HK A", "hk-a", ["hist-kira"]),
     "hk-b": product("HK B", "hk-b", ["hist-kira"]),
     "hk-c": product("HK C", "hk-c", ["hist-kira"]),
     "hf-a": product("HF A", "hf-a", ["hist-fotelek"]),
     "hs-a": product("HS A", "hs-a", ["hist-szekek"]),
+    "hr-a": product("HR A", "hr-a", ["hist-szekek"]),
     "ho-a": product("HO A", "ho-a", ["hist-oos"], "outofstock"),
     "hdc": product("HDC", "hdc-a", ["hist-desc-child"], "onbackorder"),
     "hd-x": product("HD X", "hd-x", ["hist-del"]),
     "hd-y": product("HD Y", "hd-y", ["hist-del"]),
+    "hn-a": product("HN A", "hn-a", ["hist-noprice"], price=""),
 }
 check("heuristic is on by default", "Bekapcsolva" in admin.admin_html("page=wc-deleted-product-urls", "wcdpr-health"))
+check("schema version 3 with the statistics table", wp("option", "get", "wcdpr_db_version") == "3" and sql(f"SHOW TABLES LIKE '{STATS}'"))
 
 # ------------------------------------------------------------------------------------------------
 # Historical URLs (deleted before the registry existed: never recorded)
@@ -85,6 +103,7 @@ expect("GET", "/shop/hist/hist-fotelek/torolt-kat/regi-termek/", 302, "/product-
 expect("GET", "/shop/hist/hist-fotelek/t1/t2/regi/", 302, "/product-category/hist/hist-fotelek/", "(3 unknown levels)")
 expect("GET", "/shop/hist/hist-fotelek/t1/t2/t3/regi/", 404, None, "(4 unknown levels: too speculative)")
 expect("GET", "/shop/hist/hist-oos/regi/", 404, None, "(only out-of-stock products; parent too generic)")
+expect("GET", "/shop/hist/hist-noprice/regi/", 404, None, "(only a product without price: not purchasable)")
 expect("GET", "/shop/hist/hist-desc/regi/", 302, "/product-category/hist/hist-desc/", "(products only in a subcategory, on backorder)")
 expect("GET", "/shop/hist/hist-szekek/hist-kira/regi/", 302, "/product-category/hist/hist-szekek/", "(same slug elsewhere is ignored)")
 expect("GET", "/shop/hist/regi/", 404, None, "(top level only: below the minimum depth)")
@@ -136,20 +155,31 @@ a = raw("GET", "/shop/hist/hist-fotelek/regi-iso/?gclid=AAA")[1]
 b = raw("GET", "/shop/hist/hist-fotelek/regi-iso/?gclid=BBB")[1]
 check("no attribution leaks between visitors", "gclid=AAA" in a and "gclid=BBB" in b and "AAA" not in b, (a, b))
 
+settings(params="gclid,add-to-cart,redirect_to,wp_*,a*,token,utm_*")
+saved = json.loads(wp("option", "get", "wcdpr_settings", "--format=json"))["params"]
+check("denied parameters cannot be allowed in the settings", saved == "gclid,a*,utm_*", saved)
+loc = raw("GET", "/shop/hist/hist-fotelek/regi-deny/?gclid=1&add-to-cart=5&action=x&auth=1&utm_source=x")[1]
+check("hard denylist wins over a broad allowlist entry (a*)", "gclid=1" in loc and "utm_source=x" in loc and not re.search(r"[?&](add-to-cart|action|auth)=", loc), loc)
+settings()
+
 # Destination cache invalidation (availability changes)
+gen1 = wp("option", "get", "wcdpr_cache_version")
 expect("GET", "/shop/hist/hist-oos/regi-cache/", 404, None, "(before restock)")
 wp_eval(f'wc_update_product_stock_status({ids["ho-a"]}, "instock");')
+gen2 = wp("option", "get", "wcdpr_cache_version")
+check("cache generation is a fresh unique token after a change", gen1 != gen2 and re.fullmatch(r"[0-9a-f-]{36}", gen2), (gen1, gen2))
 expect("GET", "/shop/hist/hist-oos/regi-cache/", 302, "/product-category/hist/hist-oos/", "(after restock: cache invalidated)")
 wp_eval(f'wc_update_product_stock_status({ids["ho-a"]}, "outofstock");')
 expect("GET", "/shop/hist/hist-oos/regi-cache/", 404, None, "(out of stock again)")
 
 # ------------------------------------------------------------------------------------------------
-# Notice on the destination (fragment, no events)
+# Notice on the destination (fragment, no events, no history changes)
 # ------------------------------------------------------------------------------------------------
 st, html = Session().req("/product-category/hist/hist-fotelek/")
 script = re.search(r'<script id="wcdpr-notice">(.*?)</script>', html, re.S)
 check("notice script present on category pages", bool(script))
 check("notice script fires no analytics / pixel events", script and not re.search(r"fbq\(|gtag\(|dataLayer|ga\(|ttq\.", script.group(1)))
+check("notice script does not touch the history (no History Change page views)", script and not re.search(r"replaceState|pushState", script.group(1)))
 settings(notice=0)
 expect("GET", "/shop/hist/hist-fotelek/regi-nonotice/", 302, "/product-category/hist/hist-fotelek/", "(notice off: no fragment)", fragment="")
 settings()
@@ -167,12 +197,9 @@ wp_eval(f'wc_get_product({ids["hk-b"]})->delete(true);')
 row = registry_row("shop/hist/hist-fotelek/hist-kira/hk-b")
 check("permanent delete keeps the administrator entry", row and row["method"] == "manual" and row["target"] == "/product-category/hist/hist-szekek/", row)
 
-h = re.search(r"edit=([a-f0-9]{32})", admin.admin_html("page=wc-deleted-product-urls&tab=redirects&q=hk-b", "hk-b"))
-row_nonce_html = admin.admin_html("page=wc-deleted-product-urls&tab=redirects&q=hk-b", "wcdpr_row_action")
-row_nonce = re.search(r"do=disable(?:&amp;|&#038;)hash=[a-f0-9]{32}(?:&amp;|&#038;)_wpnonce=([a-f0-9]+)", row_nonce_html)
-admin.req(f"/wp-admin/admin-post.php?action=wcdpr_row_action&do=disable&hash={h.group(1)}&_wpnonce={row_nonce.group(1)}")
+row_action("hk-b", "disable")
 expect("GET", "/shop/hist/hist-fotelek/hist-kira/hk-b/", 404, None, "(disabled entry: 404, no heuristic fallback)")
-admin.req(f"/wp-admin/admin-post.php?action=wcdpr_row_action&do=enable&hash={h.group(1)}&_wpnonce={row_nonce.group(1)}")
+row_action("hk-b", "enable")
 expect("GET", "/shop/hist/hist-fotelek/hist-kira/hk-b/", 301, "/product-category/hist/hist-szekek/", "(enabled again)")
 
 before = registry_count()
@@ -185,11 +212,34 @@ expect("GET", "/shop/hist/hist-fotelek/kezi-410/", 410, None, "(administrator 41
 save_redirect(source="/shop/hist/hist-fotelek/kezi-kat/", target_term=wp("term", "get", "product_cat", "hist-szekek", "--by=slug", "--field=term_id"), status="302")
 expect("GET", "/shop/hist/hist-fotelek/kezi-kat/", 302, "/product-category/hist/hist-szekek/", "(administrator category target)")
 
+# Redirect graph: no chains in either direction, also when enabling; defensive runtime handling
+save_redirect(source="/shop/hist/graph-a/", target="/shop/hist/graph-b/", status="301")
+body = save_redirect(source="/shop/hist/graph-b/", target="/product-category/hist/hist-szekek/", status="301")
+check("reverse chain refused (B is already the target of A)", registry_row("shop/hist/graph-a") and not registry_row("shop/hist/graph-b") and "Átirányítási láncot nem hozunk létre" in body)
+save_redirect(source="/shop/hist/graph-e/", target="/product-category/hist/hist-szekek/", status="301", disabled="1")
+save_redirect(source="/shop/hist/graph-d/", target="/shop/hist/graph-e/", status="301")
+body = row_action("graph-e", "enable")
+check("enabling an entry that would form a chain is refused", (registry_row("shop/hist/graph-e") or {}).get("enabled") == "0" and "Átirányítási láncot nem hozunk létre" in body)
+
+save_redirect(source="/shop/hist/graph-x/", target="/shop/hist/hist-szekek/hr-a/", status="301")
+expect("GET", "/shop/hist/graph-x/", 301, "/shop/hist/hist-szekek/hr-a/", "(replacement product)")
+wp_eval(f'wp_trash_post({ids["hr-a"]});')
+expect("GET", "/shop/hist/graph-x/", 301, "/product-category/hist/hist-szekek/", "(replacement trashed later: one redirect to its category)")
+wp_eval('global $wpdb; foreach ([["shop/hist/loop-1", "/shop/hist/loop-2/"], ["shop/hist/loop-2", "/shop/hist/loop-1/"]] as [$p, $t]) { $wpdb->insert($wpdb->prefix . "wc_deleted_product_urls", ["path_hash" => md5($p), "path" => $p, "method" => "manual", "state" => "historical", "target" => $t, "status" => 301, "enabled" => 1, "updated" => current_time("mysql", true)]); }')
+expect("GET", "/shop/hist/loop-1/", 404, None, "(loop created directly in the database: no redirect loop)")
+
 # Deleted destination category: registry walks up (registry allows the top level)
 wp_eval(f'$p = wc_get_product({ids["hd-x"]}); $p->delete(false); wc_get_product({ids["hd-x"]})->delete(true);')
 expect("GET", "/shop/hist/hist-del/hd-x/", 301, "/product-category/hist/hist-del/", "(deleted product -> its category)")
 wp_eval(f'wc_get_product({ids["hd-y"]})->delete(true); wp_delete_term(get_term_by("slug", "hist-del", "product_cat")->term_id, "product_cat");')
 expect("GET", "/shop/hist/hist-del/hd-x/", 301, "/product-category/hist/", "(its category deleted -> parent)")
+
+# Database error while checking destinations: never a guessed 301 / 410
+flag("break-target", True)
+expect("GET", "/shop/hist/hist-del/hd-x/", 404, None, "(product query fails: 404, not 410 / 301)")
+expect("GET", "/shop/hist/hist-fotelek/regi-tfail/", 404, None, "(product query fails: no heuristic guess)")
+flag("break-target", False)
+expect("GET", "/shop/hist/hist-del/hd-x/", 301, "/product-category/hist/", "(error not cached: works again)")
 
 # Failed deletion does not finalize the state
 wp_eval(f'wp_trash_post({ids["hk-c"]});')
@@ -200,6 +250,21 @@ check("failed permanent delete keeps the entry 'trashed'", (registry_row("shop/h
 wp_eval(f'wp_untrash_post({ids["hk-c"]}); wp_update_post(["ID" => {ids["hk-c"]}, "post_status" => "publish"]);')
 check("restore + publish removes the automatic entry", registry_row("shop/hist/hist-fotelek/hist-kira/hk-c") is None)
 
+# Unpublishing records the public URL captured before the change
+wp_eval(f'wp_update_post(["ID" => {ids["hf-a"]}, "post_status" => "draft"]);')
+expect("GET", "/shop/hist/hist-fotelek/hf-a/", 302, "/product-category/hist/hist-fotelek/", "(unpublished -> 302)", fragment="wcdpr-gone")
+
+# Failed registry writes are reported
+flag("break-write", True)
+bw = product("BW A", "bw-a", ["hist-szekek"])
+wp_eval(f"wp_trash_post({bw});")
+flag("break-write", False)
+html = admin.admin_html("page=wc-deleted-product-urls", "wcdpr-errors")
+cell = re.search(r'id="wcdpr-errors">(.*?)</td>', html, re.S)
+check("failed registry write is shown on the overview page", cell and "Nyilvántartás írása" in cell.group(1) and f"#{bw}" in cell.group(1), cell.group(1)[:200] if cell else None)
+admin.post_admin({"action": "wcdpr_clear_errors", "_wpnonce": admin.form_nonce(html, "wcdpr_clear_errors")})
+check("error list can be cleared", wp("option", "get", "wcdpr_errors", check_rc=False) == "")
+
 # Registry unavailable: never fall back to a guess
 flag("break-lookup", True)
 expect("GET", "/shop/hist/hist-fotelek/hist-kira/hk-b/", 404, None, "(registry error: no guess overrides the admin entry)")
@@ -207,47 +272,106 @@ expect("GET", "/shop/hist/hist-fotelek/regi-dbfail/", 404, None, "(registry erro
 flag("break-lookup", False)
 
 # ------------------------------------------------------------------------------------------------
-# Import (dry run, batches, duplicates, protection of administrator entries)
+# Import jobs (unique IDs, batched Dry run and import, source confidence, locks)
 # ------------------------------------------------------------------------------------------------
+LABELS = {"new": "Új, felvehető", "upgrade": "Megerősítendő (bizonytalan → megerősített)", "live": "Élő termék (kihagyva)", "exists": "Már szerepel (kihagyva)",
+          "manual": "Kézi átirányítás (érintetlen)", "external": "Más domain (elutasítva)", "invalid": "Érvénytelen (elutasítva)", "not_product": "Nem termék-URL (kihagyva)"}
+
+
+def new_job(text, confidence="uncertain"):
+    html = admin.admin_html("page=wc-deleted-product-urls&tab=import", "wcdpr_import_preview")
+    status, body = admin.post_admin({"action": "wcdpr_import_preview", "_wpnonce": admin.form_nonce(html, "wcdpr_import_preview"), "urls": text, "confidence": confidence})
+    m = re.search(r'data-job="([0-9a-f-]+)" data-nonce="([a-f0-9]+)"', body)
+    return m.group(1), m.group(2)
+
+
+def step(job, nonce, phase, session=None):
+    return (session or admin).ajax({"action": "wcdpr_import_step", "nonce": nonce, "job": job, "phase": phase})
+
+
+def run_phase(job, nonce, phase):
+    r = {}
+    for _ in range(100):
+        r = step(job, nonce, phase)["data"]
+        if r.get("busy"):
+            time.sleep(0.5)
+            continue
+        if r.get("error") or r.get("done"):
+            break
+    return r
+
+
+def job_counts(job):
+    html = admin.admin_html(f"page=wc-deleted-product-urls&tab=import&job={job}", "wcdpr-import")
+    found = dict(re.findall(r"<tr><td>([^<]+)</td><td>(\d+)</td></tr>", html))
+    return {k: int(found.get(v, 0)) for k, v in LABELS.items()}, html
+
+
 text = "\n".join([
     "http://localhost:8089/shop/hist/hist-fotelek/import-old-1/",
     "/shop/hist/hist-fotelek/hist-kira/import-old-2/",
     "http://localhost:8089/shop/hist/hist-fotelek/hist-kira/hk-a/",
     "https://external.example/shop/hist/x/",
     "/shop/hist/../etc/passwd",
-    "http://localhost:8089/shop/hist/hist-fotelek/import-old-1/",
+    "http://localhost:8089/shop/hist/hist-fotelek/import-old-1/?utm_source=x",
     "id,link",
     '"1","http://localhost:8089/shop/hist/hist-szekek/import-old-3/"',
     "<item><g:link><![CDATA[http://localhost:8089/shop/hist/hist-desc/import-old-4/]]></g:link></item>",
     "http://localhost:8089/shop/hist/hist-fotelek/hist-kira/hk-b/",
 ])
 before = registry_count()
-html = admin.admin_html("page=wc-deleted-product-urls&tab=import", "wcdpr_import_preview")
-admin.post_admin({"action": "wcdpr_import_preview", "_wpnonce": admin.form_nonce(html, "wcdpr_import_preview"), "urls": text})
-html = admin.admin_html("page=wc-deleted-product-urls&tab=import", "wcdpr-import-run")
-counts = dict(re.findall(r"<tr><td>([^<]+)</td><td>(\d+)</td></tr>", html))
-check("import dry run classifies URLs", counts.get("Új, felvehető") == "4" and counts.get("Élő termék (kihagyva)") == "1" and counts.get("Más domain (elutasítva)") == "1" and counts.get("Érvénytelen (elutasítva)") == "1" and counts.get("Kézi átirányítás (érintetlen)") == "1", counts)
-check("dry run changes nothing", registry_count() == before)
+job1, nonce = new_job(text)
+flag("import-small", True)
+r = step(job1, nonce, "classify")["data"]
+flag("import-small", False)
+check("Dry run runs in steps (interrupted after 1 URL)", r["processed"] == 1 and not r["done"], r)
+r = run_phase(job1, nonce, "classify")
+counts, html = job_counts(job1)
+check("Dry run classifies URLs (duplicates merged)", r["done"] and r["total"] == 8 and counts == {"new": 4, "upgrade": 0, "live": 1, "exists": 0, "manual": 1, "external": 1, "invalid": 1, "not_product": 0}, (r, counts))
+check("Dry run changes nothing", registry_count() == before)
+check("uncertain source preview: closest category or 404", "/product-category/hist/hist-fotelek/" in html and ">410<" not in html)
 
-nonce = re.search(r"const nonce = '([a-f0-9]+)'", html).group(1)
 flag("break-import", True)
-r = admin.ajax({"action": "wcdpr_import_batch", "nonce": nonce})["data"]
+r = step(job1, nonce, "import")["data"]
 flag("break-import", False)
 check("database failure during import is reported, nothing skipped", r["error"] and r["processed"] == 0 and registry_count() == before, r)
 flag("import-small", True)
-r1 = admin.ajax({"action": "wcdpr_import_batch", "nonce": nonce})["data"]
+r1 = step(job1, nonce, "import")["data"]
 flag("import-small", False)
 check("interrupted import keeps its progress", r1["processed"] == 1 and not r1["done"], r1)
-r2 = admin.ajax({"action": "wcdpr_import_batch", "nonce": nonce})["data"]
-check("import resumes and finishes", r2["done"] and r2["processed"] == 4 and registry_count() == before + 4, r2)
+r2 = run_phase(job1, nonce, "import")
+check("import resumes and finishes", r2["done"] and r2["added"] == 4 and registry_count() == before + 4, r2)
 check("administrator entry untouched by the import", (registry_row("shop/hist/hist-fotelek/hist-kira/hk-b") or {}).get("target") == "/product-category/hist/hist-szekek/")
-expect("GET", "/shop/hist/hist-fotelek/import-old-1/", 301, "/product-category/hist/hist-fotelek/", "(imported historical URL -> 301)", fragment="wcdpr-gone")
+check("uncertain imports are stored as 'uncertain'", (registry_row("shop/hist/hist-fotelek/import-old-1") or {}).get("state") == "uncertain")
+expect("GET", "/shop/hist/hist-fotelek/import-old-1/", 302, "/product-category/hist/hist-fotelek/", "(uncertain import -> 302, 'moved' notice)", fragment="wcdpr-moved")
 
-html = admin.admin_html("page=wc-deleted-product-urls&tab=import", "wcdpr_import_preview")
-admin.post_admin({"action": "wcdpr_import_preview", "_wpnonce": admin.form_nonce(html, "wcdpr_import_preview"), "urls": text})
-html = admin.admin_html("page=wc-deleted-product-urls&tab=import", "wcdpr-import-run")
-counts = dict(re.findall(r"<tr><td>([^<]+)</td><td>(\d+)</td></tr>", html))
-check("re-import is idempotent (all known)", counts.get("Új, felvehető") == "0" and counts.get("Már szerepel (kihagyva)") == "4", counts)
+job2, nonce2 = new_job(text, "confirmed")
+run_phase(job2, nonce2, "classify")
+counts, _ = job_counts(job2)
+check("confirmed source upgrades the uncertain entries", counts["upgrade"] == 4 and counts["new"] == 0, counts)
+r = run_phase(job2, nonce2, "import")
+check("confirmation import", r["done"] and r["upgraded"] == 4 and r["added"] == 0, r)
+expect("GET", "/shop/hist/hist-fotelek/import-old-1/", 301, "/product-category/hist/hist-fotelek/", "(confirmed historical URL -> 301)", fragment="wcdpr-gone")
+
+job3, nonce3 = new_job(text, "confirmed")
+run_phase(job3, nonce3, "classify")
+counts, html = job_counts(job3)
+check("re-import is idempotent (all known, nothing to import)", counts["exists"] == 4 and counts["new"] == 0 and counts["upgrade"] == 0 and re.search(r'id="wcdpr-import-run"\s+disabled', html), counts)
+
+# Parallel jobs are isolated; parallel steps of one job never double-process (owner-token lock)
+job_a, nonce_a = new_job("/shop/hist/hist-szekek/par-a1/\n/shop/hist/hist-szekek/par-a2/")
+job_b, nonce_b = new_job("\n".join(f"/shop/hist/hist-szekek/par-b{i}/" for i in range(12)))
+check("each Dry run gets its own job", job_a != job_b)
+flag("import-small", True)
+with concurrent.futures.ThreadPoolExecutor(4) as ex:
+    list(ex.map(lambda _: [step(job_b, nonce_b, "classify") for _ in range(6)], range(4)))
+flag("import-small", False)
+run_phase(job_b, nonce_b, "classify")
+run_phase(job_a, nonce_a, "classify")
+ca, _ = job_counts(job_a)
+cb, _ = job_counts(job_b)
+check("parallel steps on one job: every URL counted exactly once", sum(cb.values()) == 12 and cb["new"] == 12, cb)
+check("jobs do not overwrite each other", sum(ca.values()) == 2 and ca["new"] == 2, ca)
 
 boundary = uuid.uuid4().hex
 html = admin.admin_html("page=wc-deleted-product-urls&tab=import", "wcdpr_import_preview")
@@ -258,9 +382,11 @@ body = "".join([
     f"--{boundary}\r\nContent-Disposition: form-data; name=\"urls\"\r\n\r\n\r\n",
     f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"feed.xml\"\r\nContent-Type: text/xml\r\n\r\n{xml}\r\n--{boundary}--\r\n",
 ]).encode()
-admin.req("/wp-admin/admin-post.php", raw_body=body, headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
-html = admin.admin_html("page=wc-deleted-product-urls&tab=import", "wcdpr-import-run")
-check("XML file upload parsed as text (no entity expansion)", "xml-old-5" in html and "root:" not in html)
+status, page = admin.req("/wp-admin/admin-post.php", raw_body=body, headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+m = re.search(r'data-job="([0-9a-f-]+)" data-nonce="([a-f0-9]+)"', page)
+run_phase(m.group(1), m.group(2), "classify")
+counts, html = job_counts(m.group(1))
+check("XML file upload parsed as text (no entity expansion)", counts["new"] == 1 and "xml-old-5" in html and "root:" not in html, counts)
 
 # ------------------------------------------------------------------------------------------------
 # Unauthorized requests
@@ -271,12 +397,14 @@ customer.login("vevo", "vevo")
 st, _ = customer.post_admin({"action": "wcdpr_save_settings", "heuristic_status": "301"})
 st2, _ = admin.post_admin({"action": "wcdpr_save_settings", "heuristic_status": "301"})
 check("settings change without nonce / without capability is rejected", st in (302, 403) and st2 == 403 and "301" != json.loads(wp("option", "get", "wcdpr_settings", "--format=json") or "{}").get("heuristic_status", "302"), (st, st2))
-r = customer.ajax({"action": "wcdpr_import_batch", "nonce": nonce})
-check("import batch rejected for customers", r == -1 or (isinstance(r, dict) and r.get("status") in (400, 403)), str(r)[:80])
+r = step(job_a, nonce_a, "import", customer)
+check("import steps rejected for customers", r == -1 or (isinstance(r, dict) and r.get("status") in (400, 403)), str(r)[:80])
 
 # ------------------------------------------------------------------------------------------------
-# Bot traffic: bounded cost and storage
+# Statistics and bot traffic: atomic counters, bounded cost and storage
 # ------------------------------------------------------------------------------------------------
+for _ in range(6):
+    raw("GET", "/shop/hist/hist-fotelek/nepszeru-regi-fotel/")
 rows_before = registry_count()
 t0 = time.time()
 
@@ -288,13 +416,17 @@ def hit(i):
 with concurrent.futures.ThreadPoolExecutor(8) as ex:
     codes = list(ex.map(hit, range(300)))
 elapsed = time.time() - t0
-unresolved = json.loads(wp("option", "get", "wcdpr_unresolved", "--format=json") or "{}")
 check("300 random URLs: products-like under a category redirect, the rest 404", codes.count(302) == 150 and codes.count(404) == 150, {c: codes.count(c) for c in set(codes)})
 check("random traffic is fast (< 60 s for 300 requests)", elapsed < 60, f"{elapsed:.1f}s")
 check("no registry growth from random traffic", registry_count() == rows_before)
-check("unresolved list stays bounded (<= 200)", len(unresolved) <= 200, len(unresolved))
-daily = json.loads(wp("option", "get", "wcdpr_daily", "--format=json") or "{}")
-check("heuristic hits are counted (aggregated per day)", sum(int(v.get("heuristic", 0)) for v in daily.values()) >= 150, daily)
+per_url = sql(f"SELECT kind, COUNT(*) AS n FROM {STATS} WHERE kind IN ('redirected', 'unresolved') GROUP BY kind")
+check("per-URL statistics stay bounded (test limit 100)", sum(int(x["n"]) for x in per_url) <= 100, per_url)
+daily = sql(f"SELECT SUM(hits) AS n FROM {STATS} WHERE kind = 'day_heuristic'")
+check("parallel hits are all counted (atomic daily counter)", int(daily[0]["n"] or 0) >= 155, daily)
+html = admin.admin_html("page=wc-deleted-product-urls", "wcdpr-redirected")
+top = re.search(r'id="wcdpr-redirected">.*?<tbody>\s*<tr><td><code>([^<]+)</code></td><td>(\d+)', html, re.S)
+check("most requested old product URL report (frequent URL survives pruning)", top and top.group(1) == "/shop/hist/hist-fotelek/nepszeru-regi-fotel/" and int(top.group(2)) == 6, top.groups() if top else None)
+check("unresolved URL report", re.search(r'id="wcdpr-unresolved">.*?<code>/shop/rnd-', html, re.S))
 
 st, csv = admin.req("/wp-admin/admin-post.php?action=wcdpr_export&_wpnonce=" + re.search(r"action=wcdpr_export(?:&amp;|&#038;)_wpnonce=([a-f0-9]+)", admin.admin_html("page=wc-deleted-product-urls&tab=redirects", "wcdpr_export")).group(1))
 check("CSV export", st == 200 and csv.startswith("path,method,state") and "hk-b" in csv)
@@ -310,17 +442,18 @@ progress = wp("option", "get", "wcdpr_backfill")
 check("interrupted back-fill keeps numeric progress", progress.isdigit() and progress != "0", progress)
 with concurrent.futures.ThreadPoolExecutor(6) as ex:
     list(ex.map(lambda _: admin.req("/wp-admin/admin.php?page=wc-deleted-product-urls"), range(12)))
-for _ in range(10):
+for _ in range(40):
     if wp("option", "get", "wcdpr_backfill") == "done":
         break
     admin.req("/wp-admin/admin.php?page=wc-deleted-product-urls")
 flag("backfill-slow", False)
-check("concurrent back-fill requests never overlap (lock)", wp("option", "get", "e2e_bf_max") == "1", wp("option", "get", "e2e_bf_max"))
+check("concurrent back-fill requests never overlap (owner-token lock)", wp("option", "get", "e2e_bf_max") == "1", wp("option", "get", "e2e_bf_max"))
 check("back-fill completes and records every trashed product once", wp("option", "get", "wcdpr_backfill") == "done" and all((registry_row(f"shop/hist/hist-fotelek/hist-kira/bf-{i}") or {}).get("state") == "trashed" for i in range(9)))
 check("back-fill lock released", wp("option", "get", "wcdpr_backfill_lock", check_rc=False) == "")
+check("a foreign token cannot release a lock", wp_eval('$t = wcdpr_lock_acquire("wcdpr_test_lock", 60); wcdpr_lock_release("wcdpr_test_lock", "foreign"); $held = false === wcdpr_lock_acquire("wcdpr_test_lock", 60); wcdpr_lock_release("wcdpr_test_lock", $t); echo $held && false !== wcdpr_lock_acquire("wcdpr_test_lock", 60) ? "ok" : "bad";') == "ok")
 
 # ------------------------------------------------------------------------------------------------
-# Unsupported permalink structure, then schema failure (destructive: last)
+# Unsupported permalink structure, then schema failures (destructive: last)
 # ------------------------------------------------------------------------------------------------
 wp_eval('$p = get_option("woocommerce_permalinks"); $p["product_base"] = "/product/"; update_option("woocommerce_permalinks", $p);')
 wp("rewrite", "flush")
@@ -328,6 +461,14 @@ expect("GET", "/product/regi-termek/", 404, None, "(no category in product URLs:
 wp_eval('$p = get_option("woocommerce_permalinks"); $p["product_base"] = "/shop/%product_cat%/"; update_option("woocommerce_permalinks", $p);')
 wp("rewrite", "flush")
 expect("GET", "/shop/hist/hist-fotelek/hist-kira/hk-a/", 200, None, "(permalinks restored)")
+
+wp_eval(f'global $wpdb; $wpdb->query("ALTER TABLE {TABLE} DROP INDEX method_state"); delete_option("wcdpr_db_version");')
+flag("break-schema", True)
+health = admin.admin_html("page=wc-deleted-product-urls", "wcdpr-health")
+check("missing index detected: version not stored, health shows it", wp("option", "get", "wcdpr_db_version", check_rc=False) == "" and "method_state" in health)
+flag("break-schema", False)
+admin.admin_html("page=wc-deleted-product-urls", "wcdpr-health")
+check("index repaired automatically once possible", wp("option", "get", "wcdpr_db_version") == "3" and any(r["Key_name"] == "method_state" for r in sql(f"SHOW INDEX FROM {TABLE}")))
 
 flag("break-schema", True)
 wp_eval('global $wpdb; $wpdb->query("DROP TABLE {$wpdb->prefix}wc_deleted_product_urls"); delete_option("wcdpr_db_version"); delete_option("wcdpr_install_error");')
@@ -337,7 +478,11 @@ expect("GET", "/shop/hist/hist-fotelek/regi-noschema/", 404, None, "(registry un
 expect("GET", "/shop/hist/hist-fotelek/hist-kira/hk-a/", 200, None, "(live product during schema failure)")
 flag("break-schema", False)
 admin.admin_html("page=wc-deleted-product-urls", "wcdpr-health")
-check("schema installs once the failure is gone", wp("option", "get", "wcdpr_db_version") == "2")
+check("schema installs once the failure is gone", wp("option", "get", "wcdpr_db_version") == "3")
+
+logs = subprocess.run(COMPOSE + ["logs", "wp"], capture_output=True, text=True).stdout
+php_errors = [line for line in logs.splitlines() if re.search(r"PHP (Warning|Notice|Fatal|Deprecated|Parse)", line) and "mu-plugins" in line]
+check("no PHP warnings/notices/errors from the snippets", not php_errors, php_errors[:3])
 
 print("\n" + ("ALL PASS" if not failures else f"{len(failures)} FAILED: " + "; ".join(failures)), flush=True)
 sys.exit(1 if failures else 0)
