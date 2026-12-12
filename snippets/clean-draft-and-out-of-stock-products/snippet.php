@@ -5,7 +5,8 @@
  * Path:         snippets/clean-draft-and-out-of-stock-products/snippet.php
  * License:      GPL-2.0-or-later
  *
- * Adds a "Terméktakarítás" page under the WooCommerce admin menu that removes, in batches of 50:
+ * Adds a "Terméktakarítás" page under the WooCommerce admin menu that removes, in batches
+ * (50 drafts / 10 published products per request, to stay under CDN timeouts):
  *   - every draft product, and
  *   - every published product whose stock status is `outofstock`.
  * Private products and published products on backorder (`onbackorder`) are always kept.
@@ -28,10 +29,10 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-function wcpc_cleanup_query($type, $count = false) {
+function wcpc_cleanup_query($type, $count = false, $limit = 50) {
     $args = [
         'post_type'      => 'product',
-        'posts_per_page' => $count ? 1 : 50,
+        'posts_per_page' => $count ? 1 : (int) $limit,
         'fields'         => 'ids',
         'orderby'        => 'ID',
         'order'          => 'ASC',
@@ -199,7 +200,20 @@ add_action('admin_menu', function () {
                             })
                         });
 
-                        const result = await response.json();
+                        const text = await response.text();
+                        let result;
+
+                        try {
+                            result = JSON.parse(text);
+                        } catch (parseError) {
+                            // E.g. a CDN timeout page (Cloudflare 524) instead of JSON.
+                            const error = new Error(
+                                'A szerver nem JSON választ adott (HTTP ' +
+                                response.status + ', valószínűleg időtúllépés).'
+                            );
+                            error.retryable = true;
+                            throw error;
+                        }
 
                         if (!result.success) {
                             throw new Error(
@@ -259,10 +273,35 @@ add_action('admin_menu', function () {
 
                         let total = 0;
                         let failure = null;
+                        let retries = 0;
 
                         try {
                             while (true) {
-                                const result = await request(mode);
+                                let result;
+
+                                try {
+                                    result = await request(mode);
+                                    retries = 0;
+                                } catch (error) {
+                                    // Timeouts / network errors: the batch is safe to repeat,
+                                    // because every product is re-checked on the server.
+                                    const retryable = error.retryable || error instanceof TypeError;
+
+                                    if (!retryable || retries >= 3) {
+                                        throw error;
+                                    }
+
+                                    retries++;
+                                    progress.textContent =
+                                        label + ': ' +
+                                        total.toLocaleString('hu-HU') + ' db – ' +
+                                        'időtúllépés, újrapróbálás ' + retries + '/3 (10 mp múlva)...';
+
+                                    await new Promise(
+                                        resolve => setTimeout(resolve, 10000)
+                                    );
+                                    continue;
+                                }
 
                                 total += result.changed;
 
@@ -366,19 +405,31 @@ add_action('wp_ajax_wcpc_cleanup_products', function () {
             );
         }
 
-        $ids = wcpc_cleanup_query('draft');
+        // Drafts are cheap to trash; published products trigger cache purges
+        // (page cache, CDN, SEO plugins), so they go in small batches to stay
+        // well under CDN timeouts (e.g. Cloudflare's 100 s).
+        $ids = wcpc_cleanup_query('draft', false, 50);
 
         if (empty($ids)) {
-            $ids = wcpc_cleanup_query('outofstock');
+            $ids = wcpc_cleanup_query('outofstock', false, 10);
         }
 
     // Lomtár ürítése.
     } elseif ($mode === 'empty') {
-        $ids = wcpc_cleanup_query('trash');
+        $ids = wcpc_cleanup_query('trash', false, 10);
 
     } else {
         wp_send_json_error('Érvénytelen művelet.');
     }
+
+    // Finish the batch even if the browser or CDN gives up waiting.
+    ignore_user_abort(true);
+    if (function_exists('set_time_limit')) {
+        @set_time_limit(300); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+    }
+
+    // Recount product category terms once per batch instead of after every product.
+    wp_defer_term_counting(true);
 
     $changed = 0;
     $error = null;
@@ -462,6 +513,8 @@ add_action('wp_ajax_wcpc_cleanup_products', function () {
             break;
         }
     }
+
+    wp_defer_term_counting(false);
 
     // Végtelen ciklus megelőzése.
     if (!empty($ids) && $changed === 0 && !$error) {

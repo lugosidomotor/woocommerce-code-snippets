@@ -30,7 +30,8 @@ An admin page (**WooCommerce → Terméktakarítás**) that removes **draft** pr
 - **Authenticated AJAX POST only.** `check_ajax_referer()` nonce, plus `manage_woocommerce`, `delete_products`, `delete_others_products`, `delete_published_products`, and a per-product `delete_post` check.
 - **Re-checks every product right before acting.** Status and `_stock_status` are read again immediately before each product is touched, so anything restocked or published since the Dry run is skipped.
 - **WooCommerce-native deletion.** Uses `WC_Product::delete()`, so variations, product lookup tables, and caches are handled by WooCommerce itself.
-- **Batches of 50 with 300 ms pauses**, so large catalogs do not hit PHP timeouts.
+- **Small batches**: 50 drafts, but only 10 published or trashed products per request, because trashing a published product triggers cache purges (page cache, CDN, SEO plugins). This keeps every request well under CDN timeouts such as Cloudflare's 100 seconds. Term counts are recounted once per batch (`wp_defer_term_counting()`), and a batch finishes even if the browser stops waiting (`ignore_user_abort()`).
+- **Survives timeouts**: if a request returns a non-JSON page (e.g. a Cloudflare 524) or the network drops, the page waits 10 seconds and retries, up to 3 times in a row. This is safe, because every product is re-checked on the server.
 - **Stops on the first error** and reports the product ID; a batch that changes nothing is treated as an error, so the loop can never spin forever.
 
 ---

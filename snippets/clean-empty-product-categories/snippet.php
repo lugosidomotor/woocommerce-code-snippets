@@ -1,242 +1,564 @@
 <?php
 /**
- * Snippet Name: Clean Empty WooCommerce Product Categories (DB-Verified)
+ * Snippet Name: Clean Empty WooCommerce Product Categories (DB-Verified, Admin UI)
  * Repository:   https://github.com/lugosidomotor/woocommerce-code-snippets
  * Path:         snippets/clean-empty-product-categories/snippet.php
  * License:      GPL-2.0-or-later
  *
- * Safely inspects and deletes ONLY 100% empty `product_cat` terms by querying
- * `wp_term_relationships` + `wp_posts` directly (avoiding WooCommerce's filtered
- * `$term->count` trap, which can report `0` for categories containing out-of-stock,
- * draft, private, or catalog-hidden products).
+ * Adds an "Üres kategóriák" page under the WooCommerce admin menu that finds and deletes ONLY
+ * 100% empty `product_cat` terms. Emptiness is read directly from `wp_term_relationships` +
+ * `wp_posts` (avoiding WooCommerce's filtered `$term->count` trap, which can report `0` for
+ * categories holding out-of-stock, draft, private or catalog-hidden products).
+ *
+ * A category is deletable only if it has no product in any status except auto-draft (published,
+ * draft, private, pending, scheduled AND trashed products all protect it), its WooCommerce
+ * `product_count_product_cat` meta is 0, it has no protected descendant, and it is not the
+ * default product category. Deletion runs deepest-first, so no subcategory is ever re-parented.
+ *
+ * Steps: read-only Dry run → (optional) recount WooCommerce term counts → delete in batches.
+ * Every action is an authenticated AJAX POST with a nonce and the `manage_product_terms` capability.
  *
  * Usage:
- *   1. Paste into WPCode / Code Snippets (PHP Snippet, Run Everywhere) and Activate.
- *   2. Open: https://yourstore.com/wp-admin/?wc_clean_empty_cats=1 (read-only Dry-Run preview).
- *   3. Review the table, back up your database, and click "Delete Empty Categories" (POST + Nonce).
- *   4. Deactivate / remove this snippet immediately after cleanup.
+ *   1. Back up your database.
+ *   2. Paste into WPCode / Code Snippets (PHP Snippet, admin area / Run Everywhere) and Activate.
+ *   3. Open WooCommerce → Üres kategóriák, click "Dry run" and review the list.
+ *   4. Click "Üres kategóriák törlése" and confirm.
+ *   5. Deactivate / remove this snippet after cleanup.
+ *
+ * Note: the admin UI labels are in Hungarian.
  */
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
+/**
+ * Reads every product category with real product usage straight from the database
+ * and classifies it. Returns deletable terms deepest-first.
+ */
+function wcec_scan(): array {
+	global $wpdb;
+
+	$default_cat = (int) get_option( 'default_product_cat', 0 );
+
+	$rows = $wpdb->get_results(
+		"SELECT t.term_id, t.name, t.slug, tt.term_taxonomy_id, tt.parent,
+			(
+				SELECT COUNT(DISTINCT tr.object_id)
+				FROM {$wpdb->term_relationships} tr
+				INNER JOIN {$wpdb->posts} p ON p.ID = tr.object_id
+				WHERE tr.term_taxonomy_id = tt.term_taxonomy_id
+				  AND p.post_type = 'product'
+				  AND p.post_status NOT IN ('trash', 'auto-draft')
+			) AS live_products,
+			(
+				SELECT COUNT(DISTINCT tr2.object_id)
+				FROM {$wpdb->term_relationships} tr2
+				INNER JOIN {$wpdb->posts} p2 ON p2.ID = tr2.object_id
+				WHERE tr2.term_taxonomy_id = tt.term_taxonomy_id
+				  AND p2.post_type = 'product'
+				  AND p2.post_status = 'publish'
+			) AS published_products,
+			(
+				SELECT COUNT(DISTINCT tr3.object_id)
+				FROM {$wpdb->term_relationships} tr3
+				INNER JOIN {$wpdb->posts} p3 ON p3.ID = tr3.object_id
+				WHERE tr3.term_taxonomy_id = tt.term_taxonomy_id
+				  AND p3.post_type = 'product'
+				  AND p3.post_status = 'trash'
+			) AS trashed_products
+		FROM {$wpdb->terms} t
+		INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_id = t.term_id
+		WHERE tt.taxonomy = 'product_cat'"
+	);
+
+	if ( ! is_array( $rows ) ) {
+		return [ 'error' => 'Adatbázis-lekérdezési hiba.' ];
+	}
+
+	// Load all term meta in one query instead of one per category.
+	update_termmeta_cache( array_map( 'intval', wp_list_pluck( $rows, 'term_id' ) ) );
+
+	$by_id    = [];
+	$children = [];
+	foreach ( $rows as $r ) {
+		$tid           = (int) $r->term_id;
+		$r->meta_count = (int) get_term_meta( $tid, 'product_count_product_cat', true );
+		$by_id[ $tid ] = $r;
+		$children[ (int) $r->parent ][] = $tid;
+	}
+
+	// A descendant that is not deletable protects all of its ancestors.
+	$has_protected_descendant = static function ( int $tid ) use ( &$has_protected_descendant, $by_id, $children, $default_cat ): bool {
+		foreach ( $children[ $tid ] ?? [] as $cid ) {
+			if ( ! isset( $by_id[ $cid ] ) ) {
+				continue;
+			}
+			$c = $by_id[ $cid ];
+			if (
+				$cid === $default_cat ||
+				(int) $c->live_products > 0 ||
+				(int) $c->trashed_products > 0 ||
+				(int) $c->meta_count > 0 ||
+				$has_protected_descendant( $cid )
+			) {
+				return true;
+			}
+		}
+		return false;
+	};
+
+	$path_of = static function ( int $tid ) use ( $by_id ): array {
+		$names = [];
+		$seen  = [];
+		while ( $tid && isset( $by_id[ $tid ] ) && ! isset( $seen[ $tid ] ) ) {
+			$seen[ $tid ] = true;
+			array_unshift( $names, html_entity_decode( (string) $by_id[ $tid ]->name, ENT_QUOTES | ENT_HTML5, 'UTF-8' ) );
+			$tid = (int) $by_id[ $tid ]->parent;
+		}
+		return $names;
+	};
+
+	$stats = [
+		'total'         => count( $rows ),
+		'deletable'     => 0,
+		'with_products' => 0,
+		'draft_only'    => 0,
+		'trash_only'    => 0,
+		'stale'         => 0,
+		'parents'       => 0,
+		'default'       => isset( $by_id[ $default_cat ] ) ? 1 : 0,
+	];
+	$deletable = [];
+
+	foreach ( $rows as $r ) {
+		$tid = (int) $r->term_id;
+
+		if ( $tid === $default_cat ) {
+			continue;
+		}
+		if ( (int) $r->live_products > 0 ) {
+			if ( 0 === (int) $r->published_products ) {
+				$stats['draft_only']++;
+			} else {
+				$stats['with_products']++;
+			}
+			continue;
+		}
+		if ( (int) $r->trashed_products > 0 ) {
+			$stats['trash_only']++;
+			continue;
+		}
+		// Checked before the meta count: WooCommerce's count includes products of subcategories.
+		if ( $has_protected_descendant( $tid ) ) {
+			$stats['parents']++;
+			continue;
+		}
+		if ( (int) $r->meta_count > 0 ) {
+			$stats['stale']++;
+			continue;
+		}
+
+		$path        = $path_of( $tid );
+		$deletable[] = [
+			'id'    => $tid,
+			'slug'  => (string) $r->slug,
+			'path'  => implode( ' › ', $path ),
+			'depth' => count( $path ),
+		];
+	}
+
+	// Deepest first, so children are always deleted before their parents.
+	usort(
+		$deletable,
+		static function ( array $a, array $b ): int {
+			return [ $b['depth'], $a['path'] ] <=> [ $a['depth'], $b['path'] ];
+		}
+	);
+
+	$stats['deletable'] = count( $deletable );
+
+	return [ 'stats' => $stats, 'deletable' => $deletable ];
+}
+
+/**
+ * Fresh, per-term usage check used right before a term is deleted.
+ */
+function wcec_term_is_still_empty( int $term_id ): bool {
+	global $wpdb;
+
+	$term = get_term( $term_id, 'product_cat' );
+	if ( ! $term instanceof WP_Term ) {
+		return false;
+	}
+	if ( $term_id === (int) get_option( 'default_product_cat', 0 ) ) {
+		return false;
+	}
+	if ( (int) get_term_meta( $term_id, 'product_count_product_cat', true ) > 0 ) {
+		return false;
+	}
+	// Any remaining child (deletable children were removed earlier in deepest-first order) blocks deletion.
+	if ( ! empty( get_term_children( $term_id, 'product_cat' ) ) ) {
+		return false;
+	}
+
+	$used = (int) $wpdb->get_var(
+		$wpdb->prepare(
+			"SELECT COUNT(*)
+			FROM {$wpdb->term_relationships} tr
+			INNER JOIN {$wpdb->posts} p ON p.ID = tr.object_id
+			WHERE tr.term_taxonomy_id = %d
+			  AND p.post_type = 'product'
+			  AND p.post_status <> 'auto-draft'",
+			(int) $term->term_taxonomy_id
+		)
+	);
+
+	return 0 === $used;
+}
+
 add_action(
-	'init',
+	'admin_menu',
 	static function (): void {
-		if ( empty( $_REQUEST['wc_clean_empty_cats'] ) ) {
-			return;
-		}
-		if ( ! is_user_logged_in() || ! current_user_can( 'manage_woocommerce' ) ) {
-			wp_die( esc_html__( 'Unauthorized. Administrator / Shop Manager capability required.', 'woocommerce' ), 403 );
-		}
+		add_submenu_page(
+			'woocommerce',
+			'Üres kategóriák',
+			'Üres kategóriák',
+			'manage_product_terms',
+			'wc-empty-categories',
+			static function (): void {
+				?>
+				<div class="wrap">
+					<h1>Üres termékkategóriák takarítása</h1>
 
-		// Prevent browser, page-cache, or CDN caching of the diagnostic / deletion output.
-		nocache_headers();
-		header( 'Cache-Control: no-store, no-cache, must-revalidate, max-age=0' );
-		header( 'Content-Type: text/html; charset=utf-8' );
+					<p>
+						Csak a teljesen üres termékkategóriákat törli. A számolás közvetlenül
+						az adatbázisból történik, nem a WooCommerce által mutatott számokból.
+					</p>
 
-		global $wpdb;
+					<p>
+						Védett marad minden kategória, amelyben bármilyen termék van (közzétett,
+						vázlat, privát vagy lomtárban lévő), amelynek nem üres alkategóriája van,
+						és az alapértelmezett kategória.
+					</p>
 
-		$default_cat = (int) get_option( 'default_product_cat', 0 );
+					<table class="widefat striped" style="max-width:750px;margin:20px 0;">
+						<thead>
+							<tr>
+								<th>Kategóriák</th>
+								<th>Darabszám</th>
+							</tr>
+						</thead>
+						<tbody>
+							<tr><td>Összes kategória</td><td id="wcec-total">-</td></tr>
+							<tr>
+								<td><strong>Törölhető (teljesen üres)</strong></td>
+								<td id="wcec-deletable" style="color:#b32d2e;font-weight:bold;">-</td>
+							</tr>
+							<tr><td>Védett: közzétett termék van benne</td><td id="wcec-with_products">-</td></tr>
+							<tr><td>Védett: csak vázlat / privát termék van benne</td><td id="wcec-draft_only">-</td></tr>
+							<tr><td>Védett: csak lomtárban lévő termék van benne (a termék-lomtár ürítése után törölhető)</td><td id="wcec-trash_only">-</td></tr>
+							<tr><td>Védett: elavult WooCommerce-számláló (újraszámolás után nézd meg újra)</td><td id="wcec-stale">-</td></tr>
+							<tr><td>Védett: nem üres alkategóriája van</td><td id="wcec-parents">-</td></tr>
+							<tr><td>Alapértelmezett kategória (sosem törlődik)</td><td id="wcec-default">-</td></tr>
+						</tbody>
+					</table>
 
-		// Query real product relationships directly from the database (publish, draft, private, pending, future).
-		$rows = $wpdb->get_results(
-			"SELECT t.term_id, t.name, t.slug, tt.term_taxonomy_id, tt.parent, tt.count AS raw_count,
-				(
-					SELECT COUNT(DISTINCT tr.object_id)
-					FROM {$wpdb->term_relationships} tr
-					INNER JOIN {$wpdb->posts} p ON p.ID = tr.object_id
-					WHERE tr.term_taxonomy_id = tt.term_taxonomy_id
-					  AND p.post_type = 'product'
-					  AND p.post_status NOT IN ('trash', 'auto-draft')
-				) AS real_products,
-				(
-					SELECT COUNT(DISTINCT tr2.object_id)
-					FROM {$wpdb->term_relationships} tr2
-					INNER JOIN {$wpdb->posts} p2 ON p2.ID = tr2.object_id
-					WHERE tr2.term_taxonomy_id = tt.term_taxonomy_id
-					  AND p2.post_type = 'product'
-					  AND p2.post_status = 'publish'
-				) AS published_products
-			FROM {$wpdb->terms} t
-			INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_id = t.term_id
-			WHERE tt.taxonomy = 'product_cat'
-			ORDER BY t.name ASC"
+					<p>
+						<button id="wcec-dry-run" class="button button-secondary">Dry run</button>
+
+						<button id="wcec-recount" class="button button-secondary" disabled>
+							Számlálók újraszámolása
+						</button>
+
+						<button id="wcec-delete" class="button button-primary"
+								style="background:#b32d2e;border-color:#b32d2e;" disabled>
+							Üres kategóriák törlése
+						</button>
+					</p>
+
+					<h2 id="wcec-progress">Első lépés: Dry run</h2>
+
+					<div id="wcec-list-wrap" style="display:none;max-width:1000px;">
+						<h2 id="wcec-list-title">Törölhető kategóriák</h2>
+						<table class="widefat striped">
+							<thead>
+								<tr><th>Kategória</th><th>Slug</th><th>ID</th></tr>
+							</thead>
+							<tbody id="wcec-list"></tbody>
+						</table>
+					</div>
+
+					<script>
+					(() => {
+						const nonce = '<?php echo esc_js( wp_create_nonce( 'wcec_cleanup' ) ); ?>';
+						const LIST_LIMIT = 1000;
+
+						const dry = document.getElementById('wcec-dry-run');
+						const recount = document.getElementById('wcec-recount');
+						const del = document.getElementById('wcec-delete');
+						const progress = document.getElementById('wcec-progress');
+						const listWrap = document.getElementById('wcec-list-wrap');
+						const listTitle = document.getElementById('wcec-list-title');
+						const listBody = document.getElementById('wcec-list');
+
+						let stats = null;
+
+						async function request(mode) {
+							const response = await fetch(ajaxurl, {
+								method: 'POST',
+								credentials: 'same-origin',
+								body: new URLSearchParams({
+									action: 'wcec_empty_categories',
+									nonce: nonce,
+									mode: mode
+								})
+							});
+
+							const text = await response.text();
+							let result;
+
+							try {
+								result = JSON.parse(text);
+							} catch (parseError) {
+								const error = new Error(
+									'A szerver nem JSON választ adott (HTTP ' +
+									response.status + ', valószínűleg időtúllépés).'
+								);
+								error.retryable = true;
+								throw error;
+							}
+
+							if (!result.success) {
+								throw new Error(result.data || 'Ismeretlen hiba');
+							}
+
+							return result.data;
+						}
+
+						function lock() {
+							dry.disabled = true;
+							recount.disabled = true;
+							del.disabled = true;
+						}
+
+						function unlock() {
+							dry.disabled = false;
+							recount.disabled = !stats;
+							del.disabled = !stats || stats.deletable === 0;
+						}
+
+						function esc(value) {
+							const div = document.createElement('div');
+							div.textContent = String(value);
+							return div.innerHTML;
+						}
+
+						function render(data) {
+							stats = data.stats;
+
+							Object.keys(stats).forEach(key => {
+								const el = document.getElementById('wcec-' + key);
+								if (el) {
+									el.textContent = Number(stats[key]).toLocaleString('hu-HU');
+								}
+							});
+
+							const items = data.deletable || [];
+							listBody.innerHTML = items.slice(0, LIST_LIMIT).map(item =>
+								'<tr><td>' + esc(item.path) + '</td><td><code>' +
+								esc(item.slug) + '</code></td><td>' + Number(item.id) + '</td></tr>'
+							).join('');
+
+							listTitle.textContent = 'Törölhető kategóriák (' +
+								items.length.toLocaleString('hu-HU') + ' db' +
+								(items.length > LIST_LIMIT ? ', az első ' + LIST_LIMIT + ' látszik' : '') + ')';
+							listWrap.style.display = items.length ? '' : 'none';
+						}
+
+						async function refresh() {
+							render(await request('dry'));
+						}
+
+						dry.onclick = async () => {
+							lock();
+							stats = null;
+							progress.textContent = 'Kategóriák ellenőrzése...';
+
+							try {
+								await refresh();
+								progress.textContent = 'Dry run kész. Nem történt módosítás.';
+							} catch (error) {
+								progress.textContent = 'Hiba: ' + error.message;
+							} finally {
+								unlock();
+							}
+						};
+
+						recount.onclick = async () => {
+							lock();
+							progress.textContent = 'WooCommerce-számlálók újraszámolása...';
+
+							try {
+								render(await request('recount'));
+								progress.textContent = 'Számlálók frissítve, a táblázat a friss állapotot mutatja.';
+							} catch (error) {
+								progress.textContent = 'Hiba: ' + error.message;
+							} finally {
+								unlock();
+							}
+						};
+
+						del.onclick = async () => {
+							if (!stats || !stats.deletable) return;
+
+							if (!confirm(
+								stats.deletable +
+								' üres kategóriát törölsz véglegesen. Van friss adatbázis-mentésed? Folytatod?'
+							)) return;
+
+							lock();
+
+							let total = 0;
+							let failure = null;
+							let retries = 0;
+
+							try {
+								while (true) {
+									let result;
+
+									try {
+										result = await request('delete');
+										retries = 0;
+									} catch (error) {
+										const retryable = error.retryable || error instanceof TypeError;
+
+										if (!retryable || retries >= 3) {
+											throw error;
+										}
+
+										retries++;
+										progress.textContent = 'Törölve: ' +
+											total.toLocaleString('hu-HU') + ' db – időtúllépés, újrapróbálás ' +
+											retries + '/3 (10 mp múlva)...';
+
+										await new Promise(resolve => setTimeout(resolve, 10000));
+										continue;
+									}
+
+									total += result.changed;
+									progress.textContent = 'Törölve: ' + total.toLocaleString('hu-HU') + ' db';
+
+									if (result.error) {
+										throw new Error(result.error);
+									}
+
+									if (result.done) {
+										break;
+									}
+
+									await new Promise(resolve => setTimeout(resolve, 300));
+								}
+							} catch (error) {
+								failure = error.message;
+							}
+
+							try {
+								progress.textContent = 'Törölve: ' + total.toLocaleString('hu-HU') +
+									' db – számlálók újraszámolása...';
+								render(await request('recount'));
+							} catch (error) {
+								stats = null;
+								failure = failure || error.message;
+							}
+
+							progress.textContent = 'Törölve: ' + total.toLocaleString('hu-HU') + ' db' +
+								(failure ? ' – HIBA: ' + failure : ' – KÉSZ!');
+
+							unlock();
+						};
+					})();
+					</script>
+				</div>
+				<?php
+			}
 		);
+	}
+);
 
-		if ( ! is_array( $rows ) ) {
-			echo '<p>Database query failed.</p>';
-			exit;
+add_action(
+	'wp_ajax_wcec_empty_categories',
+	static function (): void {
+		check_ajax_referer( 'wcec_cleanup', 'nonce' );
+
+		if ( ! current_user_can( 'manage_product_terms' ) || ! current_user_can( 'delete_product_terms' ) ) {
+			wp_send_json_error( 'Nincs megfelelő jogosultság.', 403 );
 		}
 
-		$by_id    = array();
-		$children = array();
-		foreach ( $rows as $r ) {
-			$tid                 = (int) $r->term_id;
-			$r->wc_meta_count    = (int) get_term_meta( $tid, 'product_count_product_cat', true );
-			$by_id[ $tid ]       = $r;
-			$children[ (int) $r->parent ][] = $tid;
+		$mode = sanitize_key( $_POST['mode'] ?? '' );
+
+		ignore_user_abort( true );
+		if ( function_exists( 'set_time_limit' ) ) {
+			@set_time_limit( 300 ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
 		}
 
-		$has_active_descendant = static function ( int $tid ) use ( &$has_active_descendant, $by_id, $children ): bool {
-			foreach ( $children[ $tid ] ?? array() as $cid ) {
-				if ( ! isset( $by_id[ $cid ] ) ) {
-					continue;
-				}
-				$ch = $by_id[ $cid ];
-				if ( (int) $ch->real_products > 0 || (int) $ch->wc_meta_count > 0 || $has_active_descendant( $cid ) ) {
-					return true;
-				}
-			}
-			return false;
-		};
-
-		$deletable       = array();
-		$skipped_parents = array();
-		$draft_only      = array();
-
-		foreach ( $rows as $r ) {
-			$tid = (int) $r->term_id;
-			if ( $tid === $default_cat ) {
-				continue;
-			}
-			if ( (int) $r->real_products > 0 ) {
-				if ( 0 === (int) $r->published_products ) {
-					$draft_only[] = $r;
-				}
-				continue;
-			}
-			if ( (int) $r->wc_meta_count > 0 ) {
-				continue;
-			}
-			if ( $has_active_descendant( $tid ) ) {
-				$skipped_parents[] = $r;
-				continue;
-			}
-			$deletable[] = $r;
-		}
-
-		$did_delete   = false;
-		$deleted_list = array();
-		$failed_list  = array();
-
-		// Execute deletion ONLY on authenticated POST with valid CSRF nonce.
-		if ( 'POST' === ( $_SERVER['REQUEST_METHOD'] ?? '' ) && ! empty( $_POST['wc_confirm_delete'] ) ) {
-			$nonce = isset( $_POST['_wpnonce'] ) ? sanitize_text_field( wp_unslash( (string) $_POST['_wpnonce'] ) ) : '';
-			if ( ! wp_verify_nonce( $nonce, 'wc_clean_empty_cats_delete' ) ) {
-				wp_die( esc_html__( 'Invalid security nonce. Please reload the preview and try again.', 'woocommerce' ), 403 );
-			}
-
-			$did_delete = true;
-			foreach ( $deletable as $r ) {
-				$tid = (int) $r->term_id;
-				$res = wp_delete_term( $tid, 'product_cat' );
-				if ( true === $res ) {
-					$deleted_list[] = $r;
-				} else {
-					$failed_list[] = $r;
-				}
-			}
-
+		if ( 'recount' === $mode ) {
 			if ( function_exists( 'wc_recount_all_terms' ) ) {
 				wc_recount_all_terms();
 			}
+			$mode = 'dry';
 		}
 
-		$self_url = admin_url( '?wc_clean_empty_cats=1' );
-		?>
-		<!DOCTYPE html>
-		<html lang="en">
-		<head>
-			<meta charset="UTF-8">
-			<title>WooCommerce Empty Product Categories Cleaner</title>
-			<style>
-				body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; max-width: 980px; margin: 32px auto; padding: 0 20px; color: #111827; background: #f8fafc; }
-				.card { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 20px 24px; margin-bottom: 18px; }
-				h1 { margin: 0 0 8px; font-size: 22px; }
-				.stats { display: flex; gap: 14px; flex-wrap: wrap; margin: 14px 0; }
-				.stat { background: #f1f5f9; border-radius: 8px; padding: 10px 14px; font-size: 13px; }
-				.stat strong { font-size: 18px; display: block; }
-				.notice-ok { background: #ecfdf5; border: 1px solid #a7f3d0; color: #065f46; padding: 12px 16px; border-radius: 8px; margin-bottom: 16px; }
-				.notice-warn { background: #fffbeb; border: 1px solid #fde68a; color: #92400e; padding: 12px 16px; border-radius: 8px; margin-bottom: 16px; }
-				table { width: 100%; border-collapse: collapse; font-size: 13px; }
-				th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #e2e8f0; }
-				th { background: #f8fafc; font-size: 11px; text-transform: uppercase; color: #64748b; }
-				code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
-				.btn-danger { background: #dc2626; color: #fff; border: 0; border-radius: 8px; padding: 10px 18px; font-size: 14px; font-weight: 600; cursor: pointer; }
-				.btn-danger:hover { background: #b91c1c; }
-				.btn-link { display: inline-block; margin-left: 12px; color: #1d4ed8; text-decoration: none; font-size: 13.5px; }
-			</style>
-		</head>
-		<body>
-			<div class="card">
-				<h1>WooCommerce Empty Product Categories Cleaner (DB-Verified)</h1>
-				<div class="stats">
-					<div class="stat"><span>Total Categories</span><strong><?php echo count( $rows ); ?></strong></div>
-					<div class="stat"><span>100% Empty (Deletable)</span><strong><?php echo count( $deletable ); ?></strong></div>
-					<div class="stat"><span>Protected: Active Subcategories</span><strong><?php echo count( $skipped_parents ); ?></strong></div>
-					<div class="stat"><span>Protected: Draft / Private Products Only</span><strong><?php echo count( $draft_only ); ?></strong></div>
-				</div>
+		if ( 'dry' === $mode ) {
+			$scan = wcec_scan();
+			if ( isset( $scan['error'] ) ) {
+				wp_send_json_error( $scan['error'] );
+			}
+			wp_send_json_success( $scan );
+		}
 
-				<?php if ( $did_delete ) : ?>
-					<div class="notice-ok">
-						<strong>Cleanup completed:</strong> Deleted <strong><?php echo count( $deleted_list ); ?></strong> empty categories (<?php echo count( $failed_list ); ?> failed).
-						Please <strong>deactivate this snippet now</strong> and purge your page/CDN cache.
-					</div>
-					<p><a class="btn-link" href="<?php echo esc_url( $self_url ); ?>">&larr; Reload Dry-Run Preview</a></p>
-				<?php elseif ( empty( $deletable ) ) : ?>
-					<div class="notice-ok"><strong>All clean!</strong> Zero 100%-empty product categories remain in the database. You can safely deactivate this snippet now.</div>
-				<?php else : ?>
-					<div class="notice-warn">
-						<strong>Dry-Run Preview (no changes made yet):</strong>
-						Every category below has <code>0</code> non-trashed products in <code>wp_term_relationships</code>, <code>0</code> in WooCommerce term meta, and <code>0</code> active subcategories.
-						Back up your database before clicking Delete.
-					</div>
-					<form method="post" action="<?php echo esc_url( $self_url ); ?>" onsubmit="return confirm('Delete <?php echo count( $deletable ); ?> truly empty product categories? Make sure you have a database backup first.');">
-						<?php wp_nonce_field( 'wc_clean_empty_cats_delete' ); ?>
-						<input type="hidden" name="wc_clean_empty_cats" value="1" />
-						<input type="hidden" name="wc_confirm_delete" value="1" />
-						<button type="submit" class="btn-danger">Delete <?php echo count( $deletable ); ?> Empty Categories</button>
-						<a class="btn-link" href="<?php echo esc_url( admin_url( 'edit-tags.php?taxonomy=product_cat&post_type=product' ) ); ?>">Open WP Admin Categories</a>
-					</form>
-				<?php endif; ?>
-			</div>
+		if ( 'delete' !== $mode ) {
+			wp_send_json_error( 'Érvénytelen művelet.' );
+		}
 
-			<?php if ( ! $did_delete && ! empty( $deletable ) ) : ?>
-				<div class="card">
-					<h2 style="margin-top:0;font-size:16px;">Deletable Empty Categories (<?php echo count( $deletable ); ?>)</h2>
-					<table>
-						<thead><tr><th>Term ID</th><th>Name</th><th>Slug</th><th>Parent</th></tr></thead>
-						<tbody>
-							<?php foreach ( $deletable as $r ) : ?>
-								<?php $pname = isset( $by_id[ (int) $r->parent ] ) ? $by_id[ (int) $r->parent ]->name : '— (Top level)'; ?>
-								<tr>
-									<td><code>#<?php echo (int) $r->term_id; ?></code></td>
-									<td><strong><?php echo esc_html( html_entity_decode( (string) $r->name, ENT_QUOTES | ENT_HTML5, 'UTF-8' ) ); ?></strong></td>
-									<td><code><?php echo esc_html( (string) $r->slug ); ?></code></td>
-									<td><?php echo esc_html( html_entity_decode( (string) $pname, ENT_QUOTES | ENT_HTML5, 'UTF-8' ) ); ?></td>
-								</tr>
-							<?php endforeach; ?>
-						</tbody>
-					</table>
-				</div>
-			<?php endif; ?>
+		$scan = wcec_scan();
+		if ( isset( $scan['error'] ) ) {
+			wp_send_json_error( $scan['error'] );
+		}
 
-			<?php if ( ! empty( $skipped_parents ) ) : ?>
-				<div class="card">
-					<h2 style="margin-top:0;font-size:16px;">Protected Parent Categories (0 direct products, but active subcategories)</h2>
-					<ul>
-						<?php foreach ( $skipped_parents as $r ) : ?>
-							<li><code>#<?php echo (int) $r->term_id; ?></code> — <?php echo esc_html( html_entity_decode( (string) $r->name, ENT_QUOTES | ENT_HTML5, 'UTF-8' ) ); ?> (<code><?php echo esc_html( (string) $r->slug ); ?></code>)</li>
-						<?php endforeach; ?>
-					</ul>
-				</div>
-			<?php endif; ?>
-		</body>
-		</html>
-		<?php
-		exit;
-	},
-	99
+		$batch   = array_slice( $scan['deletable'], 0, 25 );
+		$changed = 0;
+		$error   = null;
+
+		foreach ( $batch as $item ) {
+			$tid = (int) $item['id'];
+
+			// Ismételt ellenőrzés közvetlenül a törlés előtt.
+			if ( ! wcec_term_is_still_empty( $tid ) ) {
+				continue;
+			}
+
+			$result = wp_delete_term( $tid, 'product_cat' );
+
+			if ( true === $result ) {
+				$changed++;
+			} else {
+				$error = 'Nem törölhető kategória: #' . $tid . ' (' . $item['path'] . ')';
+				break;
+			}
+		}
+
+		// Végtelen ciklus megelőzése.
+		if ( ! empty( $batch ) && 0 === $changed && ! $error ) {
+			$error = 'Nem történt módosítás az aktuális kötegben.';
+		}
+
+		wp_send_json_success(
+			[
+				'changed' => $changed,
+				'done'    => empty( $batch ),
+				'error'   => $error,
+			]
+		);
+	}
 );
