@@ -33,7 +33,15 @@ $rows = $wpdb->get_results("
                WHERE tr.term_taxonomy_id = tt.term_taxonomy_id
                  AND p.post_type = \"product\"
                  AND p.post_status NOT IN (\"trash\", \"auto-draft\")
-           ) AS real_products
+           ) AS real_products,
+           (
+               SELECT COUNT(DISTINCT tr3.object_id)
+               FROM {$wpdb->term_relationships} tr3
+               INNER JOIN {$wpdb->posts} p3 ON p3.ID = tr3.object_id
+               WHERE tr3.term_taxonomy_id = tt.term_taxonomy_id
+                 AND p3.post_type = \"product\"
+                 AND p3.post_status = \"trash\"
+           ) AS trashed_products
     FROM {$wpdb->terms} t
     INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_id = t.term_id
     WHERE tt.taxonomy = \"product_cat\"
@@ -49,10 +57,10 @@ foreach ($rows as $r) {
     $children[(int) $r->parent][] = $tid;
 }
 
-$has_active = function (int $tid) use (&$has_active, $by_id, $children): bool {
+$has_active = function (int $tid) use (&$has_active, $by_id, $children, $default_cat): bool {
     foreach ($children[$tid] ?? [] as $cid) {
         if (!isset($by_id[$cid])) continue;
-        if ((int) $by_id[$cid]->real_products > 0 || (int) $by_id[$cid]->wc_meta_count > 0 || $has_active($cid)) {
+        if ($cid === $default_cat || (int) $by_id[$cid]->real_products > 0 || (int) $by_id[$cid]->trashed_products > 0 || (int) $by_id[$cid]->wc_meta_count > 0 || $has_active($cid)) {
             return true;
         }
     }
@@ -63,7 +71,7 @@ echo $do_delete ? "=== LIVE DELETE ===\n" : "=== DRY-RUN (NO CHANGES) ===\n";
 $count = 0;
 foreach ($rows as $r) {
     $tid = (int) $r->term_id;
-    if ($tid === $default_cat || (int) $r->real_products > 0 || (int) $r->wc_meta_count > 0) {
+    if ($tid === $default_cat || (int) $r->real_products > 0 || (int) $r->trashed_products > 0 || (int) $r->wc_meta_count > 0) {
         continue;
     }
     if ($has_active($tid)) {
