@@ -25,6 +25,7 @@
 | Snippet | Category | Summary | Docs |
 | :--- | :--- | :--- | :--- |
 | [`clean-empty-product-categories`](snippets/clean-empty-product-categories/) | SEO / Taxonomy Hygiene | Safely finds and deletes **truly empty** `product_cat` terms by querying `wp_term_relationships` + `wp_posts` directly (avoiding WooCommerce's misleading `$term->count` trap), protecting draft/private products, parent categories with active children, and `default_product_cat`. | [README](snippets/clean-empty-product-categories/README.md) |
+| [`clean-draft-and-out-of-stock-products`](snippets/clean-draft-and-out-of-stock-products/) | Catalog Hygiene / Bulk Cleanup | Admin page (**WooCommerce → Terméktakarítás**) that moves **draft** and **published out-of-stock** products to the Trash in batches of 50 after a read-only **Dry-Run**, then optionally empties the product Trash. **Private** and **backorder** products are always kept, and every product is re-checked right before it is touched. | [README](snippets/clean-draft-and-out-of-stock-products/README.md) |
 
 ---
 
