@@ -26,6 +26,7 @@
 | :--- | :--- | :--- | :--- |
 | [`clean-empty-product-categories`](snippets/clean-empty-product-categories/) | SEO / Taxonomy Hygiene | Safely finds and deletes **truly empty** `product_cat` terms by querying `wp_term_relationships` + `wp_posts` directly (avoiding WooCommerce's misleading `$term->count` trap), protecting draft/private products, parent categories with active children, and `default_product_cat`. | [README](snippets/clean-empty-product-categories/README.md) |
 | [`clean-draft-and-out-of-stock-products`](snippets/clean-draft-and-out-of-stock-products/) | Catalog Hygiene / Bulk Cleanup | Admin page (**WooCommerce → Terméktakarítás**) that moves **draft** and **published out-of-stock** products to the Trash in batches of 50 after a read-only **Dry-Run**, then optionally empties the product Trash. **Private** and **backorder** products are always kept, and every product is re-checked right before it is touched. | [README](snippets/clean-draft-and-out-of-stock-products/README.md) |
+| [`redirect-deleted-products-to-category`](snippets/redirect-deleted-products-to-category/) | SEO / Redirects | When a product URL with a category path (`/shop/%product_cat%/…`) would return **404** (deleted, trashed, or draft product), sends a **301** to the deepest category from the URL that still shows products, walking up the tree to the Shop page. Runs only on front-end 404s, after WordPress' canonical redirect, and keeps only marketing parameters (`utm_*`, `gclid`, `fbclid`…). | [README](snippets/redirect-deleted-products-to-category/README.md) |
 
 ---
 
