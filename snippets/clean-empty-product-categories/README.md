@@ -20,8 +20,10 @@ A category is deletable **only if ALL of these hold**:
 
 1. **No product in any status** except `auto-draft` is linked to it in `wp_term_relationships` + `wp_posts`. Published, draft, private, pending, scheduled, **and trashed** products all protect it, so a product restored from the Trash never comes back without its category.
 2. **`0` in WooCommerce's `product_count_product_cat` term meta.**
-3. **No protected descendant**: every child and grandchild is deletable too.
-4. **Not the WooCommerce `default_product_cat`** (e.g. *Uncategorized*).
+3. **Not used in a navigation menu** (menu items pointing to the category are detected automatically).
+4. **Not marked protected**: term meta `_wc_cleanup_protected` = `yes`, or listed by the `wcec_protected_term_ids` filter (see [Protecting Categories](#protecting-categories)).
+5. **Not the WooCommerce `default_product_cat`** (e.g. *Uncategorized*).
+6. **No protected descendant**: every child and grandchild is deletable too.
 
 The Dry run shows exactly why each protected category is kept:
 
@@ -31,20 +33,23 @@ The Dry run shows exactly why each protected category is kept:
 | *Védett: közzétett termék van benne* | Has published products |
 | *Védett: csak vázlat / privát termék van benne* | Only draft, private, pending, or scheduled products |
 | *Védett: csak lomtárban lévő termék van benne* | Only trashed products; deletable after the product Trash is emptied |
+| *Védett: menüben szerepel vagy kézzel védett* | Used in a navigation menu, or protected by term meta / filter |
+| *Védett: védett alkategóriája van* | Has a protected subcategory |
 | *Védett: elavult WooCommerce-számláló* | No products in the database, but WooCommerce's term meta still says otherwise; click *Számlálók újraszámolása*, then check again |
-| *Védett: nem üres alkategóriája van* | Has a protected subcategory |
 | *Alapértelmezett kategória* | The default product category, never deleted |
 
 ---
 
 ## Safety Design
 
+- **Fails closed.** If any database query fails (the scan, the menu lookup, or the per-term re-check), the run stops and nothing is deleted in that step.
+- **Never overlaps.** Each deletion batch (and the recount) holds an atomic, self-expiring server-side lock shared by the admin page and WP-CLI; a second request gets "busy" and waits.
 - **Dry run first.** The delete button stays disabled until a read-only Dry run has listed every deletable category with its full path, slug, and ID.
 - **Deepest first.** Subcategories are deleted before their parents, and a term that still has any child is skipped, so nothing is ever re-parented.
-- **Re-checked right before deletion.** Each term's products, term meta, children, and default-category status are read again immediately before `wp_delete_term()`.
+- **Re-checked right before deletion.** Each term's products, term meta, children, menu usage, manual protection, and default-category status are read again immediately before `wp_delete_term()`.
 - **WordPress-native deletion.** Uses `wp_delete_term()` (never raw SQL), so `wp_term_taxonomy`, `wp_termmeta`, and object caches stay clean; WooCommerce term counts are recounted (`wc_recount_all_terms()`) when the run finishes.
 - **Authenticated AJAX POST only.** `check_ajax_referer()` nonce plus the `manage_product_terms` and `delete_product_terms` capabilities.
-- **Batches of 25, survives timeouts.** If a request returns a non-JSON page (e.g. a Cloudflare 524) or the network drops, the page waits 10 seconds and retries, up to 3 times in a row; the batch finishes on the server even if the browser stops waiting.
+- **Batches of 25, sensible retries.** Server and CDN errors (5xx, e.g. a Cloudflare 524) and network drops are retried up to 3 times with growing waits (10, 20, 40 s); an expired session or missing permission stops immediately. A batch finishes on the server even if the browser stops waiting.
 - **Stops on the first error**; a batch that changes nothing is treated as an error, so the loop can never spin forever.
 
 ---
@@ -54,7 +59,7 @@ The Dry run shows exactly why each protected category is kept:
 | File | Purpose |
 | :--- | :--- |
 | [`snippet.php`](snippet.php) | Self-contained PHP snippet for **WPCode** / **Code Snippets** that adds the admin page and the AJAX handler. |
-| [`wp-cli.sh`](wp-cli.sh) | Companion **WP-CLI** shell script (`--dry-run` by default; `--delete` creates a `wp db export` backup first). Same emptiness rules. |
+| [`wp-cli.sh`](wp-cli.sh) | Companion **WP-CLI** script. It calls the snippet's own PHP functions, so the rules are identical; `--dry-run` by default, `--delete` makes a private database backup outside the web root first. |
 
 ---
 
@@ -73,13 +78,36 @@ The Dry run shows exactly why each protected category is kept:
 
 ### Method 2: WP-CLI (SSH)
 
+The script reuses the snippet's functions, so the snippet must be active in WP-CLI context too (WPCode / Code Snippets set to *Run Everywhere*, or a `mu-plugin`).
+
 ```bash
 # 1. Safe dry-run preview (default, makes zero changes)
 bash wp-cli.sh /path/to/wordpress
 
-# 2. Automatic DB backup + live delete + cache flush
-bash wp-cli.sh /path/to/wordpress --delete
+# 2. Private DB backup (outside the web root) + delete + recount + cache flush
+BACKUP_DIR="$HOME/wp-backups" bash wp-cli.sh /path/to/wordpress --delete
 ```
+
+- `BACKUP_DIR` defaults to `$HOME/wp-backups`. The script refuses to write the dump inside the WordPress directory, where it could be downloaded, and saves it with `0600` permissions.
+- Exit codes: `0` success, `1` deletion stopped on an error, `2` setup problem (snippet not active, unsafe backup location, failed backup, bad arguments).
+
+---
+
+## Protecting Categories
+
+Keep a category even when it is empty (seasonal landing pages, categories used in ads or page-builder blocks, categories a supplier import refills):
+
+```bash
+# Per category, with WP-CLI:
+wp term meta update 123 _wc_cleanup_protected yes
+```
+
+```php
+// Or in code:
+add_filter( 'wcec_protected_term_ids', fn ( array $ids ): array => array_merge( $ids, [ 123, 456 ] ) );
+```
+
+Categories used in navigation menus are protected automatically. If a product import or sync can run, pause it during the cleanup.
 
 ---
 

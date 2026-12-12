@@ -14,8 +14,8 @@
 </p>
 
 <p align="center">
-  <strong>Curated, production-hardened PHP &amp; WP-CLI snippets for WooCommerce store maintenance, SEO hygiene, and operations.</strong><br/>
-  Every snippet lives in its own documented folder, defaults to safe read-only <strong>Dry-Run</strong> mode, and avoids common WordPress/WooCommerce pitfalls.
+  <strong>Curated, tested PHP &amp; WP-CLI snippets for WooCommerce store maintenance, SEO hygiene, and operations.</strong><br/>
+  Every snippet lives in its own documented folder, starts with a read-only <strong>Dry-Run</strong>, fails closed on errors, and avoids common WordPress/WooCommerce pitfalls. Built and tested for a real store; review each snippet and try it on a staging copy before running it on a live shop.
 </p>
 
 ---
@@ -24,9 +24,9 @@
 
 | Snippet | Category | Summary | Docs |
 | :--- | :--- | :--- | :--- |
-| [`clean-empty-product-categories`](snippets/clean-empty-product-categories/) | SEO / Taxonomy Hygiene | Admin page (**WooCommerce → Üres kategóriák**) that finds **truly empty** `product_cat` terms by querying `wp_term_relationships` + `wp_posts` directly (avoiding WooCommerce's misleading `$term->count` trap) and deletes them deepest-first after a read-only **Dry-Run**. Categories with published, draft, private, or trashed products, protected subcategories, and `default_product_cat` are always kept. | [README](snippets/clean-empty-product-categories/README.md) |
+| [`clean-empty-product-categories`](snippets/clean-empty-product-categories/) | SEO / Taxonomy Hygiene | Admin page (**WooCommerce → Üres kategóriák**) that finds **truly empty** `product_cat` terms by querying `wp_term_relationships` + `wp_posts` directly (avoiding WooCommerce's misleading `$term->count` trap) and deletes them deepest-first after a read-only **Dry-Run**. Categories with published, draft, private, or trashed products, menu items, manually protected terms, protected subcategories, and `default_product_cat` are always kept; fails closed on database errors. The WP-CLI script reuses the same PHP functions. | [README](snippets/clean-empty-product-categories/README.md) |
 | [`clean-draft-and-out-of-stock-products`](snippets/clean-draft-and-out-of-stock-products/) | Catalog Hygiene / Bulk Cleanup | Admin page (**WooCommerce → Terméktakarítás**) that moves **draft** and **published out-of-stock** products to the Trash in small, CDN-timeout-safe batches after a read-only **Dry-Run**, then optionally empties the product Trash. **Private** and **backorder** products are always kept, and every product is re-checked right before it is touched. | [README](snippets/clean-draft-and-out-of-stock-products/README.md) |
-| [`redirect-deleted-products-to-category`](snippets/redirect-deleted-products-to-category/) | SEO / Redirects | When a product URL with a category path (`/shop/%product_cat%/…`) would return **404** (deleted, trashed, or draft product), sends a **301** to the deepest category from the URL that still shows products, walking up the tree to the Shop page. Runs only on front-end 404s, after WordPress' canonical redirect, and keeps only marketing parameters (`utm_*`, `gclid`, `fbclid`…). | [README](snippets/redirect-deleted-products-to-category/README.md) |
+| [`redirect-deleted-products-to-category`](snippets/redirect-deleted-products-to-category/) | SEO / Redirects | When a product URL with a category path (`/shop/%product_cat%/…`) would return **404** (deleted, trashed, or draft product), sends a **301** to its category, or the closest parent category that still shows products. Conservative: the whole category path must exist, and anything else (typos, junk segments, pagination, bot probes) keeps its 404 — no fallback to the Shop page. Runs only on front-end 404s, after WordPress' canonical redirect, and keeps only marketing parameters (`utm_*`, `gclid`, `fbclid`…). | [README](snippets/redirect-deleted-products-to-category/README.md) |
 
 ---
 
@@ -34,10 +34,11 @@
 
 Every snippet added to this repository follows strict production-safety rules:
 
-1. **Dry-Run first, authenticated POST + Nonce to mutate** — Every maintenance tool starts with a read-only Dry-Run; destructive actions require an authenticated `POST` with a verified nonce and the matching capability (e.g. `manage_woocommerce`, `manage_product_terms`), so browser prefetching or links can never trigger unintended writes. Admin tools run in small batches that stay under CDN timeouts and retry safely.
-2. **Database truth over cached counters** — Never trust WooCommerce's filtered `$term->count` or stale transients when deciding whether to delete data.
-3. **Zero external dependencies** — Drop directly into **WPCode**, **Code Snippets**, a temporary `mu-plugin`, or run via **WP-CLI**.
-4. **CI-verified across PHP 8.0–8.4** — Every push and pull request lints all `.php` and `.sh` files via [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+1. **Dry-Run first, authenticated POST + Nonce to mutate** — Every maintenance tool starts with a read-only Dry-Run; destructive actions require an authenticated `POST` with a verified nonce and the matching capability (e.g. `manage_woocommerce`, `manage_product_terms`), so browser prefetching or links can never trigger unintended writes. Admin tools run in small batches that stay under CDN timeouts, hold a server-side lock so batches never overlap, and stop on the first error.
+2. **Fail closed** — If a database query fails or safety cannot be proven, nothing is deleted.
+3. **Database truth over cached counters** — Never trust WooCommerce's filtered `$term->count` or stale transients when deciding whether to delete data.
+4. **Zero external dependencies** — Drop directly into **WPCode**, **Code Snippets**, a temporary `mu-plugin`, or run via **WP-CLI**.
+5. **CI-verified across PHP 8.0–8.4** — Every push and pull request lints all `.php` and `.sh` files via [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
 ---
 

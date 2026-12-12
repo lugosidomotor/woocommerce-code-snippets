@@ -30,8 +30,9 @@ An admin page (**WooCommerce → Terméktakarítás**) that removes **draft** pr
 - **Authenticated AJAX POST only.** `check_ajax_referer()` nonce, plus `manage_woocommerce`, `delete_products`, `delete_others_products`, `delete_published_products`, and a per-product `delete_post` check.
 - **Re-checks every product right before acting.** Status and `_stock_status` are read again immediately before each product is touched, so anything restocked or published since the Dry run is skipped.
 - **WooCommerce-native deletion.** Uses `WC_Product::delete()`, so variations, product lookup tables, and caches are handled by WooCommerce itself.
-- **Small batches**: 50 drafts, but only 10 published or trashed products per request, because trashing a published product triggers cache purges (page cache, CDN, SEO plugins). This keeps every request well under CDN timeouts such as Cloudflare's 100 seconds. Term counts are recounted once per batch (`wp_defer_term_counting()`), and a batch finishes even if the browser stops waiting (`ignore_user_abort()`).
-- **Survives timeouts**: if a request returns a non-JSON page (e.g. a Cloudflare 524) or the network drops, the page waits 10 seconds and retries, up to 3 times in a row. This is safe, because every product is re-checked on the server.
+- **Small batches**: 50 drafts, but only 10 published or trashed products per request, because trashing a published product triggers cache purges (page cache, CDN, SEO plugins). This keeps every request well under CDN timeouts such as Cloudflare's default 125-second proxy read timeout. Term counts are recounted once per batch (`wp_defer_term_counting()`), and a batch finishes even if the browser stops waiting (`ignore_user_abort()`).
+- **Never overlaps**: each batch holds an atomic, self-expiring server-side lock. If a retry arrives while the previous batch is still running, the server answers "busy" and the page waits for the lock instead of starting a second batch.
+- **Retries only what is worth retrying**: server and CDN errors (5xx, e.g. a Cloudflare 524) and network drops are retried up to 3 times with growing waits (10, 20, 40 s). An expired session, a missing permission, or any other unexpected response stops the run immediately.
 - **Stops on the first error** and reports the product ID; a batch that changes nothing is treated as an error, so the loop can never spin forever.
 
 ---
@@ -70,5 +71,5 @@ Permanent deletion has side effects beyond the product itself:
 
 1. **Regenerate your product feeds** (Google Merchant Center, Meta catalog, price-comparison sites) so removed products disappear from ads.
 2. **Purge page cache and CDN** (e.g. WP Rocket + Cloudflare) and let the XML sitemap refresh.
-3. **Redirect deleted products to their category** with [`redirect-deleted-products-to-category`](../redirect-deleted-products-to-category/), which sends every deleted product URL to the closest category that still has products (`301`), so nothing is left returning 404.
+3. **Redirect deleted products to their category** with [`redirect-deleted-products-to-category`](../redirect-deleted-products-to-category/), which sends deleted product URLs to their category, or the closest parent category that still has products (`301`). URLs without such a related category keep returning 404, which is what search engines expect.
 4. **Check Google Search Console after 7 days** under *Indexing → Pages → Not found (404)*.

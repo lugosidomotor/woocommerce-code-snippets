@@ -12,15 +12,21 @@
  *
  * A category is deletable only if it has no product in any status except auto-draft (published,
  * draft, private, pending, scheduled AND trashed products all protect it), its WooCommerce
- * `product_count_product_cat` meta is 0, it has no protected descendant, and it is not the
- * default product category. Deletion runs deepest-first, so no subcategory is ever re-parented.
+ * `product_count_product_cat` meta is 0, it is not used in a navigation menu, it is not marked
+ * protected (term meta `_wc_cleanup_protected` = `yes`, or the `wcec_protected_term_ids` filter),
+ * it is not the default product category, and none of its descendants is protected.
+ * Deletion runs deepest-first, so no subcategory is ever re-parented.
+ *
+ * Fail-closed: any database error stops the run; nothing is deleted unless emptiness is proven.
+ * A server-side lock prevents two deletion batches from running at the same time.
  *
  * Steps: read-only Dry run → (optional) recount WooCommerce term counts → delete in batches.
- * Every action is an authenticated AJAX POST with a nonce and the `manage_product_terms` capability.
+ * Every action is an authenticated AJAX POST with a nonce and product-term capabilities.
+ * The companion wp-cli.sh calls the same PHP functions, so both apply identical rules.
  *
  * Usage:
  *   1. Back up your database.
- *   2. Paste into WPCode / Code Snippets (PHP Snippet, admin area / Run Everywhere) and Activate.
+ *   2. Paste into WPCode / Code Snippets (PHP Snippet, Run Everywhere) and Activate.
  *   3. Open WooCommerce → Üres kategóriák, click "Dry run" and review the list.
  *   4. Click "Üres kategóriák törlése" and confirm.
  *   5. Deactivate / remove this snippet after cleanup.
@@ -32,9 +38,89 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
+if ( ! defined( 'WCEC_LOCK' ) ) {
+	define( 'WCEC_LOCK', 'wcec_cleanup_lock' );
+}
+
 /**
- * Reads every product category with real product usage straight from the database
- * and classifies it. Returns deletable terms deepest-first.
+ * Atomic, self-expiring lock (INSERT IGNORE on the unique option_name), shared by the admin page
+ * and WP-CLI. Returns false while another batch holds it.
+ */
+function wcec_lock_acquire( int $ttl = 360 ): bool {
+	global $wpdb;
+
+	$now = time();
+	$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value < %d", WCEC_LOCK, $now ) );
+	$inserted = $wpdb->query(
+		$wpdb->prepare(
+			"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+			WCEC_LOCK,
+			(string) ( $now + $ttl )
+		)
+	);
+	wp_cache_delete( WCEC_LOCK, 'options' );
+
+	return 1 === (int) $inserted;
+}
+
+function wcec_lock_release(): void {
+	global $wpdb;
+
+	$wpdb->delete( $wpdb->options, [ 'option_name' => WCEC_LOCK ] );
+	wp_cache_delete( WCEC_LOCK, 'options' );
+}
+
+/**
+ * Throws if the last $wpdb query failed, so callers fail closed.
+ */
+function wcec_assert_db_ok( string $context ): void {
+	global $wpdb;
+
+	if ( '' !== (string) $wpdb->last_error ) {
+		throw new RuntimeException( $context . ': ' . $wpdb->last_error );
+	}
+}
+
+/**
+ * Product category IDs used in navigation menus.
+ */
+function wcec_menu_term_ids(): array {
+	global $wpdb;
+
+	$ids = $wpdb->get_col(
+		"SELECT pm2.meta_value
+		FROM {$wpdb->postmeta} pm
+		INNER JOIN {$wpdb->postmeta} pm2 ON pm2.post_id = pm.post_id AND pm2.meta_key = '_menu_item_object_id'
+		INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id AND p.post_type = 'nav_menu_item' AND p.post_status = 'publish'
+		WHERE pm.meta_key = '_menu_item_object' AND pm.meta_value = 'product_cat'"
+	);
+	wcec_assert_db_ok( 'Menu lookup failed' );
+
+	return array_map( 'intval', (array) $ids );
+}
+
+/**
+ * Category IDs protected by rule: default category, menu items, `_wc_cleanup_protected` term meta,
+ * and the `wcec_protected_term_ids` filter.
+ */
+function wcec_rule_protected_ids( array $term_ids ): array {
+	$ids = [ (int) get_option( 'default_product_cat', 0 ) ];
+	$ids = array_merge( $ids, wcec_menu_term_ids() );
+
+	foreach ( $term_ids as $tid ) {
+		if ( 'yes' === get_term_meta( (int) $tid, '_wc_cleanup_protected', true ) ) {
+			$ids[] = (int) $tid;
+		}
+	}
+
+	$ids = array_merge( $ids, array_map( 'intval', (array) apply_filters( 'wcec_protected_term_ids', [] ) ) );
+
+	return array_fill_keys( array_filter( $ids ), true );
+}
+
+/**
+ * Reads every product category with its real product usage straight from the database and
+ * classifies it. Returns deletable terms deepest-first. Throws on any database error.
  */
 function wcec_scan(): array {
 	global $wpdb;
@@ -71,13 +157,17 @@ function wcec_scan(): array {
 		INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_id = t.term_id
 		WHERE tt.taxonomy = 'product_cat'"
 	);
-
+	wcec_assert_db_ok( 'Category scan failed' );
 	if ( ! is_array( $rows ) ) {
-		return [ 'error' => 'Adatbázis-lekérdezési hiba.' ];
+		throw new RuntimeException( 'Category scan returned no result.' );
 	}
 
+	$term_ids = array_map( 'intval', wp_list_pluck( $rows, 'term_id' ) );
+
 	// Load all term meta in one query instead of one per category.
-	update_termmeta_cache( array_map( 'intval', wp_list_pluck( $rows, 'term_id' ) ) );
+	update_termmeta_cache( $term_ids );
+
+	$rule_protected = wcec_rule_protected_ids( $term_ids );
 
 	$by_id    = [];
 	$children = [];
@@ -88,24 +178,35 @@ function wcec_scan(): array {
 		$children[ (int) $r->parent ][] = $tid;
 	}
 
-	// A descendant that is not deletable protects all of its ancestors.
-	$has_protected_descendant = static function ( int $tid ) use ( &$has_protected_descendant, $by_id, $children, $default_cat ): bool {
+	$is_protected_itself = static function ( int $tid ) use ( $by_id, $rule_protected ): bool {
+		$r = $by_id[ $tid ];
+		return isset( $rule_protected[ $tid ] ) ||
+			(int) $r->live_products > 0 ||
+			(int) $r->trashed_products > 0 ||
+			(int) $r->meta_count > 0;
+	};
+
+	// A protected descendant protects all of its ancestors. Memoized; a hierarchy loop fails closed.
+	$memo                     = [];
+	$has_protected_descendant = static function ( int $tid, array $path = [] ) use ( &$has_protected_descendant, &$memo, $by_id, $children, $is_protected_itself ): bool {
+		if ( isset( $memo[ $tid ] ) ) {
+			return $memo[ $tid ];
+		}
+		if ( isset( $path[ $tid ] ) ) {
+			return true;
+		}
+		$path[ $tid ] = true;
+
 		foreach ( $children[ $tid ] ?? [] as $cid ) {
 			if ( ! isset( $by_id[ $cid ] ) ) {
 				continue;
 			}
-			$c = $by_id[ $cid ];
-			if (
-				$cid === $default_cat ||
-				(int) $c->live_products > 0 ||
-				(int) $c->trashed_products > 0 ||
-				(int) $c->meta_count > 0 ||
-				$has_protected_descendant( $cid )
-			) {
-				return true;
+			if ( $is_protected_itself( $cid ) || $has_protected_descendant( $cid, $path ) ) {
+				return $memo[ $tid ] = true;
 			}
 		}
-		return false;
+
+		return $memo[ $tid ] = false;
 	};
 
 	$path_of = static function ( int $tid ) use ( $by_id ): array {
@@ -125,8 +226,9 @@ function wcec_scan(): array {
 		'with_products' => 0,
 		'draft_only'    => 0,
 		'trash_only'    => 0,
-		'stale'         => 0,
+		'protected'     => 0,
 		'parents'       => 0,
+		'stale'         => 0,
 		'default'       => isset( $by_id[ $default_cat ] ) ? 1 : 0,
 	];
 	$deletable = [];
@@ -147,6 +249,10 @@ function wcec_scan(): array {
 		}
 		if ( (int) $r->trashed_products > 0 ) {
 			$stats['trash_only']++;
+			continue;
+		}
+		if ( isset( $rule_protected[ $tid ] ) ) {
+			$stats['protected']++;
 			continue;
 		}
 		// Checked before the meta count: WooCommerce's count includes products of subcategories.
@@ -182,7 +288,7 @@ function wcec_scan(): array {
 }
 
 /**
- * Fresh, per-term usage check used right before a term is deleted.
+ * Fresh, per-term check used right before a term is deleted. Throws on database errors.
  */
 function wcec_term_is_still_empty( int $term_id ): bool {
 	global $wpdb;
@@ -191,7 +297,7 @@ function wcec_term_is_still_empty( int $term_id ): bool {
 	if ( ! $term instanceof WP_Term ) {
 		return false;
 	}
-	if ( $term_id === (int) get_option( 'default_product_cat', 0 ) ) {
+	if ( isset( wcec_rule_protected_ids( [ $term_id ] )[ $term_id ] ) ) {
 		return false;
 	}
 	if ( (int) get_term_meta( $term_id, 'product_count_product_cat', true ) > 0 ) {
@@ -202,7 +308,7 @@ function wcec_term_is_still_empty( int $term_id ): bool {
 		return false;
 	}
 
-	$used = (int) $wpdb->get_var(
+	$used = $wpdb->get_var(
 		$wpdb->prepare(
 			"SELECT COUNT(*)
 			FROM {$wpdb->term_relationships} tr
@@ -213,8 +319,66 @@ function wcec_term_is_still_empty( int $term_id ): bool {
 			(int) $term->term_taxonomy_id
 		)
 	);
+	wcec_assert_db_ok( 'Usage check failed for category #' . $term_id );
+	if ( null === $used ) {
+		throw new RuntimeException( 'Usage check returned no result for category #' . $term_id );
+	}
 
-	return 0 === $used;
+	return 0 === (int) $used;
+}
+
+/**
+ * Deletes up to $limit deletable categories (deepest first). Shared by the admin page and WP-CLI.
+ *
+ * @return array{busy: bool, changed: int, done: bool, error: ?string}
+ */
+function wcec_delete_batch( int $limit = 25 ): array {
+	if ( ! wcec_lock_acquire() ) {
+		return [ 'busy' => true, 'changed' => 0, 'done' => false, 'error' => null ];
+	}
+
+	$changed = 0;
+	$error   = null;
+	$batch   = null;
+
+	try {
+		$scan  = wcec_scan();
+		$batch = array_slice( $scan['deletable'], 0, $limit );
+
+		foreach ( $batch as $item ) {
+			$tid = (int) $item['id'];
+
+			// Ismételt ellenőrzés közvetlenül a törlés előtt.
+			if ( ! wcec_term_is_still_empty( $tid ) ) {
+				continue;
+			}
+
+			$result = wp_delete_term( $tid, 'product_cat' );
+
+			if ( true === $result ) {
+				$changed++;
+			} else {
+				$error = 'Nem törölhető kategória: #' . $tid . ' (' . $item['path'] . ')';
+				break;
+			}
+		}
+
+		// Végtelen ciklus megelőzése.
+		if ( ! empty( $batch ) && 0 === $changed && ! $error ) {
+			$error = 'Nem történt módosítás az aktuális kötegben.';
+		}
+	} catch ( Throwable $e ) {
+		$error = 'Leállítva, semmi nem törlődött ebben a lépésben: ' . $e->getMessage();
+	} finally {
+		wcec_lock_release();
+	}
+
+	return [
+		'busy'    => false,
+		'changed' => $changed,
+		'done'    => is_array( $batch ) && empty( $batch ) && ! $error,
+		'error'   => $error,
+	];
 }
 
 add_action(
@@ -238,8 +402,8 @@ add_action(
 
 					<p>
 						Védett marad minden kategória, amelyben bármilyen termék van (közzétett,
-						vázlat, privát vagy lomtárban lévő), amelynek nem üres alkategóriája van,
-						és az alapértelmezett kategória.
+						vázlat, privát vagy lomtárban lévő), amely menüben szerepel vagy kézzel
+						védett, amelynek védett alkategóriája van, és az alapértelmezett kategória.
 					</p>
 
 					<table class="widefat striped" style="max-width:750px;margin:20px 0;">
@@ -258,8 +422,9 @@ add_action(
 							<tr><td>Védett: közzétett termék van benne</td><td id="wcec-with_products">-</td></tr>
 							<tr><td>Védett: csak vázlat / privát termék van benne</td><td id="wcec-draft_only">-</td></tr>
 							<tr><td>Védett: csak lomtárban lévő termék van benne (a termék-lomtár ürítése után törölhető)</td><td id="wcec-trash_only">-</td></tr>
+							<tr><td>Védett: menüben szerepel vagy kézzel védett</td><td id="wcec-protected">-</td></tr>
+							<tr><td>Védett: védett alkategóriája van</td><td id="wcec-parents">-</td></tr>
 							<tr><td>Védett: elavult WooCommerce-számláló (újraszámolás után nézd meg újra)</td><td id="wcec-stale">-</td></tr>
-							<tr><td>Védett: nem üres alkategóriája van</td><td id="wcec-parents">-</td></tr>
 							<tr><td>Alapértelmezett kategória (sosem törlődik)</td><td id="wcec-default">-</td></tr>
 						</tbody>
 					</table>
@@ -293,6 +458,7 @@ add_action(
 					(() => {
 						const nonce = '<?php echo esc_js( wp_create_nonce( 'wcec_cleanup' ) ); ?>';
 						const LIST_LIMIT = 1000;
+						const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 						const dry = document.getElementById('wcec-dry-run');
 						const recount = document.getElementById('wcec-recount');
@@ -304,33 +470,56 @@ add_action(
 
 						let stats = null;
 
+						// Only server/CDN/network failures are retried; auth problems and unexpected
+						// pages stop immediately. "busy" means another batch still holds the server lock.
 						async function request(mode) {
-							const response = await fetch(ajaxurl, {
-								method: 'POST',
-								credentials: 'same-origin',
-								body: new URLSearchParams({
-									action: 'wcec_empty_categories',
-									nonce: nonce,
-									mode: mode
-								})
-							});
+							let response;
+
+							try {
+								response = await fetch(ajaxurl, {
+									method: 'POST',
+									credentials: 'same-origin',
+									body: new URLSearchParams({
+										action: 'wcec_empty_categories',
+										nonce: nonce,
+										mode: mode
+									})
+								});
+							} catch (networkError) {
+								const error = new Error('Hálózati hiba: ' + networkError.message);
+								error.retryable = true;
+								throw error;
+							}
 
 							const text = await response.text();
-							let result;
+							let result = null;
 
 							try {
 								result = JSON.parse(text);
 							} catch (parseError) {
-								const error = new Error(
-									'A szerver nem JSON választ adott (HTTP ' +
-									response.status + ', valószínűleg időtúllépés).'
-								);
-								error.retryable = true;
+								result = null;
+							}
+
+							if (result === null || typeof result !== 'object') {
+								const body = text.trim();
+
+								if (response.status === 401 || response.status === 403 || body === '-1' || body === '0') {
+									throw new Error('Lejárt munkamenet vagy nincs jogosultság (HTTP ' + response.status + '). Töltsd újra az oldalt.');
+								}
+
+								const error = new Error('A szerver nem JSON választ adott (HTTP ' + response.status + ').');
+								error.retryable = response.status >= 500 || response.status === 429 || response.status === 408;
 								throw error;
 							}
 
 							if (!result.success) {
 								throw new Error(result.data || 'Ismeretlen hiba');
+							}
+
+							if (result.data && result.data.busy) {
+								const error = new Error('Egy előző köteg még fut a szerveren.');
+								error.busy = true;
+								throw error;
 							}
 
 							return result.data;
@@ -376,17 +565,13 @@ add_action(
 							listWrap.style.display = items.length ? '' : 'none';
 						}
 
-						async function refresh() {
-							render(await request('dry'));
-						}
-
 						dry.onclick = async () => {
 							lock();
 							stats = null;
 							progress.textContent = 'Kategóriák ellenőrzése...';
 
 							try {
-								await refresh();
+								render(await request('dry'));
 								progress.textContent = 'Dry run kész. Nem történt módosítás.';
 							} catch (error) {
 								progress.textContent = 'Hiba: ' + error.message;
@@ -422,6 +607,7 @@ add_action(
 							let total = 0;
 							let failure = null;
 							let retries = 0;
+							let busyWaits = 0;
 
 							try {
 								while (true) {
@@ -429,23 +615,33 @@ add_action(
 
 									try {
 										result = await request('delete');
-										retries = 0;
 									} catch (error) {
-										const retryable = error.retryable || error instanceof TypeError;
+										if (error.busy) {
+											if (++busyWaits > 72) {
+												throw new Error('Egy előző köteg több mint 6 perce fut. Próbáld újra később.');
+											}
+											progress.textContent = 'Törölve: ' + total.toLocaleString('hu-HU') +
+												' db – egy előző köteg még fut a szerveren, várakozás...';
+											await sleep(5000);
+											continue;
+										}
 
-										if (!retryable || retries >= 3) {
+										if (!error.retryable || retries >= 3) {
 											throw error;
 										}
 
 										retries++;
-										progress.textContent = 'Törölve: ' +
-											total.toLocaleString('hu-HU') + ' db – időtúllépés, újrapróbálás ' +
-											retries + '/3 (10 mp múlva)...';
+										const wait = 10000 * Math.pow(2, retries - 1);
+										progress.textContent = 'Törölve: ' + total.toLocaleString('hu-HU') +
+											' db – ' + error.message + ' Újrapróbálás ' + retries + '/3 (' +
+											(wait / 1000) + ' mp múlva)...';
 
-										await new Promise(resolve => setTimeout(resolve, 10000));
+										await sleep(wait);
 										continue;
 									}
 
+									retries = 0;
+									busyWaits = 0;
 									total += result.changed;
 									progress.textContent = 'Törölve: ' + total.toLocaleString('hu-HU') + ' db';
 
@@ -457,7 +653,7 @@ add_action(
 										break;
 									}
 
-									await new Promise(resolve => setTimeout(resolve, 300));
+									await sleep(300);
 								}
 							} catch (error) {
 								failure = error.message;
@@ -502,63 +698,33 @@ add_action(
 			@set_time_limit( 300 ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
 		}
 
-		if ( 'recount' === $mode ) {
-			if ( function_exists( 'wc_recount_all_terms' ) ) {
-				wc_recount_all_terms();
-			}
-			$mode = 'dry';
+		if ( 'delete' === $mode ) {
+			wp_send_json_success( wcec_delete_batch( 25 ) );
 		}
 
-		if ( 'dry' === $mode ) {
-			$scan = wcec_scan();
-			if ( isset( $scan['error'] ) ) {
-				wp_send_json_error( $scan['error'] );
-			}
-			wp_send_json_success( $scan );
-		}
-
-		if ( 'delete' !== $mode ) {
+		if ( 'dry' !== $mode && 'recount' !== $mode ) {
 			wp_send_json_error( 'Érvénytelen művelet.' );
 		}
 
-		$scan = wcec_scan();
-		if ( isset( $scan['error'] ) ) {
-			wp_send_json_error( $scan['error'] );
-		}
-
-		$batch   = array_slice( $scan['deletable'], 0, 25 );
-		$changed = 0;
-		$error   = null;
-
-		foreach ( $batch as $item ) {
-			$tid = (int) $item['id'];
-
-			// Ismételt ellenőrzés közvetlenül a törlés előtt.
-			if ( ! wcec_term_is_still_empty( $tid ) ) {
-				continue;
+		try {
+			if ( 'recount' === $mode ) {
+				if ( ! wcec_lock_acquire() ) {
+					wp_send_json_success( [ 'busy' => true ] );
+				}
+				try {
+					if ( function_exists( 'wc_recount_all_terms' ) ) {
+						wc_recount_all_terms();
+					}
+				} finally {
+					wcec_lock_release();
+				}
 			}
 
-			$result = wp_delete_term( $tid, 'product_cat' );
-
-			if ( true === $result ) {
-				$changed++;
-			} else {
-				$error = 'Nem törölhető kategória: #' . $tid . ' (' . $item['path'] . ')';
-				break;
-			}
+			$scan = wcec_scan();
+		} catch ( Throwable $e ) {
+			wp_send_json_error( 'Leállítva: ' . $e->getMessage() );
 		}
 
-		// Végtelen ciklus megelőzése.
-		if ( ! empty( $batch ) && 0 === $changed && ! $error ) {
-			$error = 'Nem történt módosítás az aktuális kötegben.';
-		}
-
-		wp_send_json_success(
-			[
-				'changed' => $changed,
-				'done'    => empty( $batch ),
-				'error'   => $error,
-			]
-		);
+		wp_send_json_success( $scan );
 	}
 );
