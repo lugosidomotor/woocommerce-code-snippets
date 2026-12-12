@@ -69,5 +69,5 @@ Permanent deletion has side effects beyond the product itself:
 
 1. **Regenerate your product feeds** (Google Merchant Center, Meta catalog, price-comparison sites) so removed products disappear from ads.
 2. **Purge page cache and CDN** (e.g. WP Rocket + Cloudflare) and let the XML sitemap refresh.
-3. **Redirect deleted products that still get traffic** with a `301` to their category (e.g. Redirection plugin or Cloudflare Redirect Rules).
+3. **Redirect deleted products to their category** with [`redirect-deleted-products-to-category`](../redirect-deleted-products-to-category/), which sends every deleted product URL to the closest category that still has products (`301`), so nothing is left returning 404.
 4. **Check Google Search Console after 7 days** under *Indexing → Pages → Not found (404)*.
