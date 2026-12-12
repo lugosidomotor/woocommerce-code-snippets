@@ -7,12 +7,17 @@
  *
  * When the product permalink contains the category path (e.g. `/shop/%product_cat%/`) and a product
  * URL would return a 404 (the product was deleted, trashed or unpublished), this snippet sends a 301
- * redirect to the deepest category from that URL that still exists and still shows products, walking
- * up the category tree, and finally to the Shop page:
+ * redirect to that product's category, or to the closest parent category that still shows products:
  *
  *   /shop/butor/fotelek/kira/kira-fotel-zold/   ->  /product-category/butor/fotelek/kira/
- *   (`kira` deleted or has no visible products) ->  /product-category/butor/fotelek/
- *   (no category from the URL exists)           ->  /shop/
+ *   (`kira` has no visible products)            ->  /product-category/butor/fotelek/
+ *
+ * Conservative by design (no guessing for unknown URLs):
+ *   - the WHOLE category path of the URL must exist; only the last segment (the product slug) may be
+ *     unknown. Typos in the category path, junk segments, pagination (/shop/page/99/) and bot probes
+ *     keep their 404;
+ *   - if no category on that path still shows products, the 404 stays (no fallback to the Shop or
+ *     home page, which search engines would treat as a soft 404).
  *
  * It runs only on front-end GET/HEAD requests that WordPress has already resolved as 404, after
  * WordPress' own canonical redirect, so live products and all other pages are untouched.
@@ -87,6 +92,11 @@ add_action(
 			$parent  = (int) $term->term_id;
 		}
 
+		// The whole category path must exist; only the last segment (the product slug) may be unknown.
+		if ( empty( $chain ) || count( $chain ) < count( $segments ) - 1 ) {
+			return;
+		}
+
 		// A category is a useful target only if it still shows at least one product in the catalog.
 		$has_products = static function ( int $term_id ): bool {
 			$hidden = [ 'exclude-from-catalog' ];
@@ -133,9 +143,9 @@ add_action(
 			}
 		}
 
+		// No related category with products: keep the honest 404.
 		if ( '' === $target ) {
-			$shop   = function_exists( 'wc_get_page_permalink' ) ? wc_get_page_permalink( 'shop' ) : '';
-			$target = $shop ? $shop : home_url( '/' );
+			return;
 		}
 
 		$target = (string) apply_filters( 'wc_deleted_product_redirect_target', $target, $segments, $chain );
@@ -154,10 +164,12 @@ add_action(
 			$target = add_query_arg( $keep, $target );
 		}
 
-		// Permanent for search engines, but browsers re-check after an hour (in case a product comes back).
-		header( 'Cache-Control: public, max-age=3600' );
-		wp_safe_redirect( $target, 301, 'WC Deleted Product Redirect' );
-		exit;
+		if ( wp_safe_redirect( $target, 301, 'WC Deleted Product Redirect' ) ) {
+			// Permanent for search engines; browsers re-check after an hour and shared caches (CDN)
+			// do not store it, so a restored product is reachable again quickly.
+			header( 'Cache-Control: private, max-age=3600' );
+			exit;
+		}
 	},
 	20 // After WordPress' redirect_canonical (priority 10).
 );

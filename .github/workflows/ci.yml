@@ -33,3 +33,13 @@ jobs:
       - name: Lint all shell scripts
         run: |
           find snippets -type f -name '*.sh' -print0 | xargs -0 -n1 bash -n
+
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ShellCheck all shell scripts
+        run: |
+          find snippets -type f -name '*.sh' -print0 | xargs -0 -n1 shellcheck

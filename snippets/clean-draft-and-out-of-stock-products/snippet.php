@@ -29,6 +29,34 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
+/**
+ * Atomic, self-expiring lock (INSERT IGNORE on the unique option_name): a retried request can
+ * never run a batch while the previous one is still being processed on the server.
+ */
+function wcpc_lock_acquire($ttl = 360) {
+    global $wpdb;
+
+    $now = time();
+    $wpdb->query($wpdb->prepare(
+        "DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value < %d",
+        'wcpc_cleanup_lock', $now
+    ));
+    $inserted = $wpdb->query($wpdb->prepare(
+        "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+        'wcpc_cleanup_lock', (string) ($now + (int) $ttl)
+    ));
+    wp_cache_delete('wcpc_cleanup_lock', 'options');
+
+    return 1 === (int) $inserted;
+}
+
+function wcpc_lock_release() {
+    global $wpdb;
+
+    $wpdb->delete($wpdb->options, ['option_name' => 'wcpc_cleanup_lock']);
+    wp_cache_delete('wcpc_cleanup_lock', 'options');
+}
+
 function wcpc_cleanup_query($type, $count = false, $limit = 50) {
     $args = [
         'post_type'      => 'product',
@@ -189,29 +217,51 @@ add_action('admin_menu', function () {
 
                     let stats = null;
 
+                    // Only server/CDN/network failures are retried (e.g. a Cloudflare 524 page);
+                    // auth problems and unexpected pages stop immediately. "busy" means another
+                    // batch still holds the server-side lock.
                     async function request(mode) {
-                        const response = await fetch(ajaxurl, {
-                            method: 'POST',
-                            credentials: 'same-origin',
-                            body: new URLSearchParams({
-                                action: 'wcpc_cleanup_products',
-                                nonce: nonce,
-                                mode: mode
-                            })
-                        });
+                        let response;
+
+                        try {
+                            response = await fetch(ajaxurl, {
+                                method: 'POST',
+                                credentials: 'same-origin',
+                                body: new URLSearchParams({
+                                    action: 'wcpc_cleanup_products',
+                                    nonce: nonce,
+                                    mode: mode
+                                })
+                            });
+                        } catch (networkError) {
+                            const error = new Error('Hálózati hiba: ' + networkError.message);
+                            error.retryable = true;
+                            throw error;
+                        }
 
                         const text = await response.text();
-                        let result;
+                        let result = null;
 
                         try {
                             result = JSON.parse(text);
                         } catch (parseError) {
-                            // E.g. a CDN timeout page (Cloudflare 524) instead of JSON.
+                            result = null;
+                        }
+
+                        if (result === null || typeof result !== 'object') {
+                            const body = text.trim();
+
+                            if (response.status === 401 || response.status === 403 || body === '-1' || body === '0') {
+                                throw new Error(
+                                    'Lejárt munkamenet vagy nincs jogosultság (HTTP ' +
+                                    response.status + '). Töltsd újra az oldalt.'
+                                );
+                            }
+
                             const error = new Error(
-                                'A szerver nem JSON választ adott (HTTP ' +
-                                response.status + ', valószínűleg időtúllépés).'
+                                'A szerver nem JSON választ adott (HTTP ' + response.status + ').'
                             );
-                            error.retryable = true;
+                            error.retryable = response.status >= 500 || response.status === 429 || response.status === 408;
                             throw error;
                         }
 
@@ -219,6 +269,12 @@ add_action('admin_menu', function () {
                             throw new Error(
                                 result.data || 'Ismeretlen hiba'
                             );
+                        }
+
+                        if (result.data && result.data.busy) {
+                            const error = new Error('Egy előző köteg még fut a szerveren.');
+                            error.busy = true;
+                            throw error;
                         }
 
                         return result.data;
@@ -274,6 +330,7 @@ add_action('admin_menu', function () {
                         let total = 0;
                         let failure = null;
                         let retries = 0;
+                        let busyWaits = 0;
 
                         try {
                             while (true) {
@@ -281,28 +338,47 @@ add_action('admin_menu', function () {
 
                                 try {
                                     result = await request(mode);
-                                    retries = 0;
                                 } catch (error) {
-                                    // Timeouts / network errors: the batch is safe to repeat,
-                                    // because every product is re-checked on the server.
-                                    const retryable = error.retryable || error instanceof TypeError;
+                                    // A previous batch is still running on the server: wait for its lock.
+                                    if (error.busy) {
+                                        if (++busyWaits > 72) {
+                                            throw new Error('Egy előző köteg több mint 6 perce fut. Próbáld újra később.');
+                                        }
 
-                                    if (!retryable || retries >= 3) {
+                                        progress.textContent =
+                                            label + ': ' +
+                                            total.toLocaleString('hu-HU') + ' db – ' +
+                                            'egy előző köteg még fut a szerveren, várakozás...';
+
+                                        await new Promise(
+                                            resolve => setTimeout(resolve, 5000)
+                                        );
+                                        continue;
+                                    }
+
+                                    // Timeouts / server errors: safe to repeat, because the lock prevents
+                                    // overlapping batches and every product is re-checked on the server.
+                                    if (!error.retryable || retries >= 3) {
                                         throw error;
                                     }
 
                                     retries++;
+                                    const wait = 10000 * Math.pow(2, retries - 1);
+
                                     progress.textContent =
                                         label + ': ' +
                                         total.toLocaleString('hu-HU') + ' db – ' +
-                                        'időtúllépés, újrapróbálás ' + retries + '/3 (10 mp múlva)...';
+                                        error.message + ' Újrapróbálás ' + retries + '/3 (' +
+                                        (wait / 1000) + ' mp múlva)...';
 
                                     await new Promise(
-                                        resolve => setTimeout(resolve, 10000)
+                                        resolve => setTimeout(resolve, wait)
                                     );
                                     continue;
                                 }
 
+                                retries = 0;
+                                busyWaits = 0;
                                 total += result.changed;
 
                                 progress.textContent =
@@ -428,6 +504,26 @@ add_action('wp_ajax_wcpc_cleanup_products', function () {
         @set_time_limit(300); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
     }
 
+    // Never run two batches at once (e.g. a retry while the timed-out batch is still running).
+    if (!wcpc_lock_acquire()) {
+        wp_send_json_success([
+            'busy'    => true,
+            'changed' => 0,
+            'done'    => false,
+            'error'   => null,
+        ]);
+    }
+
+    // The candidate list was read before the lock: read it again now that we hold it.
+    if ($mode === 'move') {
+        $ids = wcpc_cleanup_query('draft', false, 50);
+        if (empty($ids)) {
+            $ids = wcpc_cleanup_query('outofstock', false, 10);
+        }
+    } else {
+        $ids = wcpc_cleanup_query('trash', false, 10);
+    }
+
     // Recount product category terms once per batch instead of after every product.
     wp_defer_term_counting(true);
 
@@ -515,6 +611,7 @@ add_action('wp_ajax_wcpc_cleanup_products', function () {
     }
 
     wp_defer_term_counting(false);
+    wcpc_lock_release();
 
     // Végtelen ciklus megelőzése.
     if (!empty($ids) && $changed === 0 && !$error) {
