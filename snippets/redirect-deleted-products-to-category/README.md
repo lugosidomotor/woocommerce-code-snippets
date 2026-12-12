@@ -1,54 +1,61 @@
-# Redirect Deleted WooCommerce Products to Their Category (301)
+# Redirect Deleted WooCommerce Products to Their Category (URL Registry)
 
-When a product is deleted, trashed, or unpublished, its URL starts returning **404**, and search results, ads, feeds, social posts, and backlinks pointing to it break. If your product permalinks contain the category path (e.g. `/shop/%product_cat%/`), the URL itself tells you where the product lived. This snippet uses that to **301-redirect the visitor to that product's category**, or to the closest parent category that still shows products.
+When a product is deleted, trashed, or unpublished, its URL starts returning **404**, and search results, ads, feeds, social posts, and backlinks pointing to it break. This snippet keeps a **registry of product URLs that really existed** and answers exactly those, instead of guessing from URL patterns:
 
 ```text
-/shop/butor/fotelek/kira/kira-fotel-zold/      ->  /product-category/butor/fotelek/kira/
-  ...if "kira" has no visible products         ->  /product-category/butor/fotelek/
-  ...if no category on the path has products   ->  404 (unchanged)
+/shop/butor/fotelek/kira/kira-fotel-zold/   (recorded when the product was trashed)
+  product in the Trash or unpublished       ->  302  /product-category/butor/fotelek/kira/
+  product permanently deleted               ->  301  /product-category/butor/fotelek/kira/
+  "kira" deleted or without products         ->  301  /product-category/butor/fotelek/
+  no category of the chain left with products ->  410  Gone
+any URL that was never a product            ->  404  (unchanged)
 ```
 
-It is **conservative by design**. It never guesses for URLs it cannot tie to a real category, because search engines treat redirects to unrelated pages (such as the Shop or home page) as soft 404s. A deleted product without a related category keeps an honest `404`.
-
-It pairs well with [`clean-draft-and-out-of-stock-products`](../clean-draft-and-out-of-stock-products/).
+It pairs with [`clean-draft-and-out-of-stock-products`](../clean-draft-and-out-of-stock-products/) and [`clean-empty-product-categories`](../clean-empty-product-categories/). Because the registry remembers each product's **whole category chain**, old URLs keep working even after empty subcategories were deleted.
 
 ---
 
 ## How It Works
 
-1. Runs on `template_redirect` at priority `20`, **only** for front-end `GET` / `HEAD` requests that WordPress has already resolved as **404**. Live products, categories, pages, and the cart/checkout are never touched.
-2. Runs **after** WordPress' own `redirect_canonical()` (priority `10`), so WordPress still handles live products reached through a wrong category path (it 301s them to their canonical URL itself).
-3. Reads the product base from WooCommerce (`wc_get_permalink_structure()`); if it does not contain `%product_cat%`, the snippet does nothing.
-4. **The whole category path must exist.** Walking the URL segments after the product base, each segment must be an existing child of the previous one (percent-encoded slugs such as `jazz-%C2%A2` work). Only the **last** segment, the product slug, may be unknown. Typos in the category path, junk segments, pagination (`/shop/page/99/`), and bot probes keep their 404.
-5. From the product's category upwards, picks the first category that still has at least one **published, catalog-visible** product, including subcategories. Products hidden from the catalog are ignored, and out-of-stock products too when *Hide out of stock items* is enabled. If none qualifies, the 404 stays.
-6. Carries over **marketing parameters only** (`utm_*`, `gclid`, `gbraid`, `wbraid`, `gad_source`, `gad_campaignid`, `fbclid`, `msclkid`, `ttclid`, `_gl`), so ad tracking survives and actions like `add-to-cart` are never replayed.
-7. Sends `301` with `X-Redirect-By: WC Deleted Product Redirect`, checks that `wp_safe_redirect()` actually redirected, and adds `Cache-Control: private, max-age=3600`: shared caches (CDN) do not store it, and browsers re-check after an hour, so a restored product becomes reachable again quickly.
+1. **Recording.**
+   - When a **published** product is trashed, unpublished (draft / pending / private / scheduled), or permanently deleted, its URL path and category chain (e.g. Bútorok › Fotelek › Kira, as term IDs) are stored in the table `{prefix}wc_deleted_product_urls`. The path is built exactly like WooCommerce's own permalink filter (`wc_product_post_type_link`).
+   - Draft products that were never public are not recorded.
+2. **Back-fill.** Products that were already in the Trash when the snippet was activated are recorded automatically on the next admin page loads (500 at a time), from WordPress' saved original slug (`_wp_desired_post_slug`).
+3. **Lifecycle.**
+   - Republishing a product (or restoring and publishing it) removes its entry, so the real page answers again.
+   - Permanent deletion switches the entry to *deleted*.
+4. **Answering.**
+   - On a front-end `GET` / `HEAD` request that WordPress resolved as **404** (after its own canonical redirect), the path is looked up by exact match (decoded, case-insensitive, slash-insensitive).
+   - For a recorded URL, the target is the **deepest category of the recorded chain that still exists and still shows catalog-visible products**. *Hide out of stock items* is respected.
+   - The status depends on the product's state:
+     - in the Trash or unpublished (it can still come back): **302**, `Cache-Control: no-store`;
+     - permanently deleted: **301**, `Cache-Control: private, max-age=3600`, so shared caches (CDN) do not store it;
+     - permanently deleted, with no category left that shows products: **410 Gone** (the theme's 404 page is shown with status 410).
+5. **Everything else stays 404.** Typos, never-existing products, pagination, and bot probes are not redirected.
+6. **Marketing parameters only.** `utm_*`, `gclid`, `gbraid`, `wbraid`, `gad_source`, `gad_campaignid`, `fbclid`, `msclkid`, `ttclid`, and `_gl` are carried over, so ad tracking survives and actions like `add-to-cart` are never replayed.
+7. **Overview.** **WooCommerce → Törölt termék-URL-ek** lists the counts per state and the latest 200 entries with their current answer (target, `404`, or `410`).
 
 ---
 
 ## Tested Scenarios
 
-Verified on WordPress + WooCommerce 11.3 (PHP 8.3) with the product base `/shop/%product_cat%/`:
+Covered by the [end-to-end suite](../../tests/e2e/) (WordPress + WooCommerce + MariaDB in Docker), among others:
 
-| Request | Result |
+| Situation | Result |
 | :--- | :--- |
-| Deleted product, its category still has products | `301` → its category |
-| Deleted product, its category became empty | `301` → parent category |
-| Deleted product, category holds only out-of-stock products (*Hide out of stock* on) | `301` → parent category |
-| Trashed product in a category with a special-character slug (`jazz-¢`) | `301` → that category |
-| Draft product (anonymous visitor) | `301` → its category |
-| Exact category path under the product base (`/shop/butor/fotelek/`) | `301` → that category |
-| `?utm_source=…&gclid=…&add-to-cart=…&foo=…` | `301` keeps only `utm_source` and `gclid` |
-| `HEAD` | `301` |
-| Non-existent subcategory in the path | `404` (unchanged) |
-| No category from the URL exists | `404` (unchanged) |
-| Extra segment after the slug (e.g. `/1600`) | `404` (unchanged) |
-| `/shop/page/99/` (paginated past the end) | `404` (unchanged) |
-| Bot probe such as `/shop/wp-admin/test/` | `404` (unchanged) |
-| `POST` | `404` (untouched) |
-| Live product | `200` (untouched) |
-| Live product via a wrong category path | WordPress' own `301` to the canonical URL |
-| Any other 404 outside the product base | `404` (untouched) |
+| Product trashed, its category still has products | `302` → its category |
+| Product trashed, its category became empty | `302` → parent category |
+| Only hidden out-of-stock products left in the category | `302` → parent category |
+| Product trashed before the snippet was activated (back-fill) | `302` → its category |
+| Special-character category slug (`jazz-¢`) | `302` → that category |
+| Product unpublished, then republished | `302`, then `200` and the entry is gone |
+| Product trashed, then restored and published | `302`, then `200` |
+| Product permanently deleted | `301` → category, cache `private, max-age=3600` |
+| Its category deleted afterwards by the category cleanup | `301` → closest surviving parent |
+| Deleted product, whole category chain gone | `410` |
+| Never-existing product URL under a valid category | `404` (opt-in heuristic: `301`) |
+| `?utm_source=…&gclid=…&add-to-cart=…&foo=…` | Only `utm_source` and `gclid` kept |
+| `POST`, live product, WordPress canonical redirect, other 404s | Untouched |
 
 ---
 
@@ -56,43 +63,41 @@ Verified on WordPress + WooCommerce 11.3 (PHP 8.3) with the product base `/shop/
 
 | File | Purpose |
 | :--- | :--- |
-| [`snippet.php`](snippet.php) | Self-contained PHP snippet for **WPCode** / **Code Snippets** (or a `mu-plugin`). |
+| [`snippet.php`](snippet.php) | Self-contained PHP snippet for **WPCode** / **Code Snippets** (or a `mu-plugin`): registry table, recording hooks, back-fill, redirect handler, overview page. |
 
 ---
 
 ## Quick Start
 
-1. In **WPCode** or **Code Snippets**, add a new PHP snippet, paste [`snippet.php`](snippet.php), set it to run on the **front end** (or everywhere), and **Activate**.
-2. Open the URL of a product you have deleted. You should land on its category with a `301`.
-3. **Keep the snippet active permanently.** It only runs when a request is already a 404.
-
-Check it from the command line:
+1. In **WPCode** or **Code Snippets**, add a new PHP snippet, paste [`snippet.php`](snippet.php), set it to **Run Everywhere**, and **Activate**, **before** removing products.
+2. Open any admin page once; the table is created, and products already in the Trash are back-filled.
+3. Check **WooCommerce → Törölt termék-URL-ek**.
+4. **Keep the snippet active permanently.** It only does work on 404 requests and on product status changes.
 
 ```bash
-curl -sI https://yourstore.com/shop/some-category/a-deleted-product/ | grep -iE '^(HTTP|location|x-redirect-by)'
+curl -sI https://yourstore.com/shop/some-category/a-trashed-product/ | grep -iE '^(HTTP|location|x-redirect-by)'
 ```
 
 ---
 
 ## Customizing
 
-Change the target, or keep the 404 for specific URLs, with the `wc_deleted_product_redirect_target` filter:
-
 ```php
-add_filter( 'wc_deleted_product_redirect_target', function ( string $url, array $segments, array $chain ): string {
-	// Keep the 404 for anything under /shop/archive/.
-	if ( isset( $segments[0] ) && 'archive' === $segments[0] ) {
-		return '';
-	}
+// Change the target, or return '' to keep the 404 / 410 for a URL.
+add_filter( 'wc_deleted_product_redirect_target', function ( string $url, object $row ): string {
 	return $url;
-}, 10, 3 );
+}, 10, 2 );
+
+// Opt-in: also redirect UNRECORDED product URLs whose whole category path exists
+// (e.g. products deleted before the registry existed). Off by default.
+add_filter( 'wc_deleted_product_redirect_heuristic', '__return_true' );
 ```
 
 ---
 
 ## Notes
 
-- **When a 404 is the right answer.** Google recommends a redirect only when there is a relevant replacement; otherwise a `404` or `410` is correct. A product's own category is a relevant replacement in most shops; if a product has a direct successor, redirect to that product explicitly instead.
-- **Requires category-based product URLs.** With the default `/product/%postname%/` base there is no category in the URL, and the snippet stays inactive.
-- **Known renames are better as explicit redirects.** For a renamed category (old slug → new slug), add a dedicated `301` (e.g. a Cloudflare Redirect Rule). This snippet deliberately ignores URLs whose category path no longer exists.
-- **Restoring a product** with the same slug makes it reachable again immediately for new visitors; browsers that already followed the redirect may keep it for up to an hour.
+- **Products deleted before the snippet was active** are unknown to the registry. They keep their `404` unless you enable the opt-in heuristic, or add explicit redirects (e.g. Cloudflare Redirect Rules).
+- **Category-based permalinks give the best result.** With a `/product/%postname%/` base there is no category chain to redirect to: recorded URLs keep their `404` while the product is trashed or unpublished, and answer `410` after permanent deletion.
+- **Renamed categories** are handled by WordPress / explicit redirects; the registry stores term IDs, so a renamed (but not deleted) category is still found.
+- **When a redirect is right.** Google recommends redirecting only to a relevant replacement; the product's own category is relevant in most shops. If a product has a direct successor, redirect to that product explicitly.

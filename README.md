@@ -14,8 +14,8 @@
 </p>
 
 <p align="center">
-  <strong>Curated, tested PHP &amp; WP-CLI snippets for WooCommerce store maintenance, SEO hygiene, and operations.</strong><br/>
-  Every snippet lives in its own documented folder, starts with a read-only <strong>Dry-Run</strong>, fails closed on errors, and avoids common WordPress/WooCommerce pitfalls. Built and tested for a real store; review each snippet and try it on a staging copy before running it on a live shop.
+  <strong>Curated, tested PHP snippets for WooCommerce store maintenance, SEO hygiene, and operations.</strong><br/>
+  Every snippet lives in its own documented folder, starts with a read-only <strong>Dry-Run</strong>, fails closed on errors, and is covered by end-to-end tests against a real WordPress + WooCommerce stack. Built for a real store; review each snippet and try it on a staging copy before running it on a live shop.
 </p>
 
 ---
@@ -24,33 +24,36 @@
 
 | Snippet | Category | Summary | Docs |
 | :--- | :--- | :--- | :--- |
-| [`clean-empty-product-categories`](snippets/clean-empty-product-categories/) | SEO / Taxonomy Hygiene | Admin page (**WooCommerce → Üres kategóriák**) that finds **truly empty** `product_cat` terms by querying `wp_term_relationships` + `wp_posts` directly (avoiding WooCommerce's misleading `$term->count` trap) and deletes them deepest-first after a read-only **Dry-Run**. Categories with published, draft, private, or trashed products, menu items, manually protected terms, protected subcategories, and `default_product_cat` are always kept; fails closed on database errors. The WP-CLI script reuses the same PHP functions. | [README](snippets/clean-empty-product-categories/README.md) |
-| [`clean-draft-and-out-of-stock-products`](snippets/clean-draft-and-out-of-stock-products/) | Catalog Hygiene / Bulk Cleanup | Admin page (**WooCommerce → Terméktakarítás**) that moves **draft** and **published out-of-stock** products to the Trash in small, CDN-timeout-safe batches after a read-only **Dry-Run**, then optionally empties the product Trash. **Private** and **backorder** products are always kept, and every product is re-checked right before it is touched. | [README](snippets/clean-draft-and-out-of-stock-products/README.md) |
-| [`redirect-deleted-products-to-category`](snippets/redirect-deleted-products-to-category/) | SEO / Redirects | When a product URL with a category path (`/shop/%product_cat%/…`) would return **404** (deleted, trashed, or draft product), sends a **301** to its category, or the closest parent category that still shows products. Conservative: the whole category path must exist, and anything else (typos, junk segments, pagination, bot probes) keeps its 404 — no fallback to the Shop page. Runs only on front-end 404s, after WordPress' canonical redirect, and keeps only marketing parameters (`utm_*`, `gclid`, `fbclid`…). | [README](snippets/redirect-deleted-products-to-category/README.md) |
+| [`clean-draft-and-out-of-stock-products`](snippets/clean-draft-and-out-of-stock-products/) | Catalog Hygiene / Bulk Cleanup | Admin page (**WooCommerce → Terméktakarítás**) that moves **draft** and **published out-of-stock** products to the Trash, then empties the Trash. The Dry-Run stores an **approval snapshot**: only the approved product IDs are ever touched, each re-checked first. Server-side progress, a shared owner-token lock, time-boxed batches, and Trash emptying limited to what the tool trashed (or the whole Trash, on request). **Private** and **backorder** products are always kept. | [README](snippets/clean-draft-and-out-of-stock-products/README.md) |
+| [`clean-empty-product-categories`](snippets/clean-empty-product-categories/) | SEO / Taxonomy Hygiene | Admin page (**WooCommerce → Üres kategóriák**) that deletes **truly empty** `product_cat` terms, read straight from the database (avoiding WooCommerce's misleading `$term->count`), deepest-first, from an approval snapshot. Keeps categories with products in any status (including the Trash), categories **linked anywhere** (menus, page and product content, blocks, Elementor, widgets, shortcodes), hand-protected ones (checkbox on the category screen), protected parents and the default category. Fails closed on database errors. | [README](snippets/clean-empty-product-categories/README.md) |
+| [`redirect-deleted-products-to-category`](snippets/redirect-deleted-products-to-category/) | SEO / Redirects | Keeps a **registry of product URLs that really existed** (recorded on trash / unpublish / delete, back-filled for products already in the Trash) and answers them precisely: **302** to the deepest surviving category while the product can still come back, **301** after permanent deletion, **410** when no related category is left. Works even after empty subcategories were deleted. Every other 404 stays a 404. | [README](snippets/redirect-deleted-products-to-category/README.md) |
 
 ---
 
 ## Design & Safety Standards
 
-Every snippet added to this repository follows strict production-safety rules:
+Every snippet in this repository follows the same rules:
 
-1. **Dry-Run first, authenticated POST + Nonce to mutate** — Every maintenance tool starts with a read-only Dry-Run; destructive actions require an authenticated `POST` with a verified nonce and the matching capability (e.g. `manage_woocommerce`, `manage_product_terms`), so browser prefetching or links can never trigger unintended writes. Admin tools run in small batches that stay under CDN timeouts, hold a server-side lock so batches never overlap, and stop on the first error.
-2. **Fail closed** — If a database query fails or safety cannot be proven, nothing is deleted.
-3. **Database truth over cached counters** — Never trust WooCommerce's filtered `$term->count` or stale transients when deciding whether to delete data.
-4. **Zero external dependencies** — Drop directly into **WPCode**, **Code Snippets**, a temporary `mu-plugin`, or run via **WP-CLI**.
-5. **CI-verified across PHP 8.0–8.4** — Every push and pull request lints all `.php` and `.sh` files via [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+1. **Dry-Run first, approval snapshot, authenticated POST + nonce** — Destructive tools start with a read-only Dry-Run that stores exactly what was approved; later batches only touch those items, re-checked right before each change. Every action is an authenticated `POST` with a verified nonce and the matching capability, so links or browser prefetching can never trigger writes.
+2. **Fail closed** — If a database query fails or safety cannot be proven, nothing is deleted, and the error message says honestly what already happened.
+3. **No overlapping work** — Cleanup batches hold one shared, atomic, owner-token maintenance lock, are time-boxed to stay far below CDN timeouts, and keep their progress on the server.
+4. **Database truth over cached counters** — Never trust WooCommerce's filtered `$term->count` or stale transients when deciding whether to delete data.
+5. **Zero external dependencies** — Drop directly into **WPCode**, **Code Snippets**, or a `mu-plugin`.
+6. **Tested on every push** — PHP 8.0–8.4 lint, ShellCheck, and an [end-to-end suite](tests/e2e/) that installs WordPress, WooCommerce and MariaDB in Docker and drives the real admin AJAX endpoints and redirects ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 
 ---
 
 ## How to Use a Snippet
 
-### Option A: WPCode / Code Snippets Plugin (No SSH required)
 1. Open the snippet folder under `snippets/<snippet-name>/` and read its `README.md`.
 2. In WordPress Admin, open **Code Snippets → Add New** (or **WPCode → Add Snippet → Add Your Custom Code (PHP Snippet)**).
-3. Paste the contents of `snippet.php`, activate it, run the documented workflow, and **deactivate/remove** one-time maintenance snippets immediately after completion.
+3. Paste the contents of `snippet.php`, activate it, and run the documented workflow. **Deactivate/remove** one-time maintenance snippets after completion; the redirect snippet is meant to stay active.
 
-### Option B: WP-CLI (SSH / VPS / Hostinger)
-Many snippets include a `wp-cli.sh` companion script with built-in dry-run preview and `wp db export` backup instructions.
+### Running the tests locally
+
+```bash
+bash tests/e2e/run.sh          # needs Docker (with compose), python3, node; KEEP=1 keeps the stack for debugging
+```
 
 ---
 
