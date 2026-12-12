@@ -106,7 +106,7 @@ def raw(method, path):
     conn.request(method, path, headers={"Host": SITE})
     resp = conn.getresponse()
     resp.read()
-    loc = (resp.getheader("Location") or "").replace(f"http://{SITE}", "")
+    loc = (resp.getheader("Location") or "").replace(f"http://{SITE}", "").split("#")[0]
     return resp.status, loc, resp.getheader("Cache-Control") or ""
 
 
@@ -126,6 +126,7 @@ def registry(sql_where="1=1"):
 
 ids = json.loads(wp("option", "get", "e2e_ids", "--format=json"))
 login()
+flag("heuristic-off", True)  # This suite checks the registry alone; test_redirect.py covers the heuristic.
 
 # Admin pages, nonces and JS syntax -----------------------------------------------------------
 st_p, n_p, js_p, _ = admin_page("wc-product-cleanup")
@@ -195,9 +196,9 @@ expect("GET", "/shop/butor/fotelek/kira/regi-kuka/", 302, "/product-category/but
 expect("GET", "/shop/butor/fotelek/solter/solter-oos/?utm_source=fb&gclid=X1&add-to-cart=5&foo=bar", 302, "/product-category/butor/fotelek/?utm_source=fb&gclid=X1", "(marketing params only)")
 expect("POST", "/shop/butor/fotelek/solter/solter-oos/", 404)
 expect("GET", "/shop/butor/fotelek/sosem-letezett/", 404, None, "(unknown URL stays 404)")
-flag("heuristic", True)
-expect("GET", "/shop/butor/fotelek/sosem-letezett/", 301, "/product-category/butor/fotelek/", "(opt-in heuristic)")
-flag("heuristic", False)
+flag("heuristic-off", False)
+expect("GET", "/shop/butor/fotelek/sosem-letezett/", 302, "/product-category/butor/fotelek/", "(historical heuristic, 302 by default)")
+flag("heuristic-off", True)
 
 # Empty trash: tool-only scope, then whole trash -------------------------------------------------
 p = ajax("wcpc_cleanup_products", n_p, "dry")["data"]
@@ -280,5 +281,6 @@ logs = subprocess.run(COMPOSE + ["logs", "wp"], capture_output=True, text=True).
 php_errors = [l for l in logs.splitlines() if re.search(r"PHP (Warning|Notice|Fatal|Deprecated|Parse)", l) and "mu-plugins" in l]
 check("no PHP warnings/notices/errors from the snippets", not php_errors, php_errors[:3])
 
+flag("heuristic-off", False)
 print("\n" + ("ALL PASS" if not failures else f"{len(failures)} FAILED: " + "; ".join(failures)), flush=True)
 sys.exit(1 if failures else 0)
