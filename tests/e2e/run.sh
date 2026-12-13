@@ -52,6 +52,7 @@ wpc rewrite flush
 dc exec -T wp mkdir -p /var/www/html/wp-content/mu-plugins
 install_file "${REPO}/snippets/clean-draft-and-out-of-stock-products/snippet.php" clean-draft-and-out-of-stock-products.php
 install_file "${REPO}/snippets/clean-empty-product-categories/snippet.php" clean-empty-product-categories.php
+install_file "${REPO}/snippets/restore-trashed-out-of-stock-products/snippet.php" restore-trashed-out-of-stock-products.php
 install_file test-hooks.php zz-e2e-test-hooks.php
 
 # Fixtures run BEFORE the redirect snippet exists, so its back-fill can be tested.
@@ -66,4 +67,5 @@ OUT_DIR="$(mktemp -d)"
 status=0
 E2E_OUT="${OUT_DIR}" python3 test_suite.py || status=1
 E2E_OUT="${OUT_DIR}" python3 test_redirect.py || status=1
+E2E_OUT="${OUT_DIR}" python3 test_restore.py || status=1
 exit "${status}"
