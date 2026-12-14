@@ -70,4 +70,9 @@ E2E_OUT="${OUT_DIR}" python3 test_suite.py || status=1
 E2E_OUT="${OUT_DIR}" python3 test_redirect.py || status=1
 E2E_OUT="${OUT_DIR}" python3 test_restore.py || status=1
 E2E_OUT="${OUT_DIR}" python3 test_purges.py || status=1
+
+# Yoast SEO only for the last test, so it cannot affect the others.
+wpc plugin install wordpress-seo --activate >/dev/null
+install_file "${REPO}/snippets/replace-text-in-yoast-seo-fields/snippet.php" replace-text-in-yoast-seo-fields.php
+E2E_OUT="${OUT_DIR}" python3 test_yoast_replace.py || status=1
 exit "${status}"
