@@ -54,6 +54,7 @@ install_file "${REPO}/snippets/clean-draft-and-out-of-stock-products/snippet.php
 install_file "${REPO}/snippets/clean-empty-product-categories/snippet.php" clean-empty-product-categories.php
 install_file "${REPO}/snippets/restore-trashed-out-of-stock-products/snippet.php" restore-trashed-out-of-stock-products.php
 install_file test-hooks.php zz-e2e-test-hooks.php
+install_file test-fake-purgers.php zz-e2e-fake-purgers.php
 
 # Fixtures run BEFORE the redirect snippet exists, so its back-fill can be tested.
 dc cp fixtures.php wp:/tmp/fixtures.php
@@ -68,4 +69,5 @@ status=0
 E2E_OUT="${OUT_DIR}" python3 test_suite.py || status=1
 E2E_OUT="${OUT_DIR}" python3 test_redirect.py || status=1
 E2E_OUT="${OUT_DIR}" python3 test_restore.py || status=1
+E2E_OUT="${OUT_DIR}" python3 test_purges.py || status=1
 exit "${status}"

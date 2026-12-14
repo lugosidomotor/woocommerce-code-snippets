@@ -20,6 +20,11 @@
  *     stay far below CDN timeouts (Cloudflare's default is 125 s).
  *   - "Empty Trash" can be limited to products this tool moved to the Trash (default), or cover the
  *     whole product Trash as captured by the Dry run.
+ *   - While emptying the Trash, the page-cache purges of WP Rocket, the Cloudflare plugin and LiteSpeed
+ *     Cache are detached for that request: a trashed product is on no public page, so deleting it changes
+ *     no cached page, and each purge (API calls, cache files, preload) costs about a second per product.
+ *     Moving products to the Trash keeps the purges (those pages do change). Filter:
+ *     wcpc_skip_cache_purge_on_empty (return false to keep them).
  *
  * Usage:
  *   1. Back up your database.
@@ -183,6 +188,67 @@ function wcpc_create_snapshot(): array {
 }
 
 /**
+ * Is this callback a page-cache purge of WP Rocket, the Cloudflare plugin or LiteSpeed Cache?
+ */
+function wcpc_is_purge_callback( $callback ): bool {
+	if ( is_string( $callback ) ) {
+		return in_array( $callback, (array) apply_filters( 'wcpc_purge_functions', [ 'rocket_clean_post' ] ), true );
+	}
+	if ( is_array( $callback ) && isset( $callback[0], $callback[1] ) && is_string( $callback[1] ) ) {
+		$class = is_object( $callback[0] ) ? get_class( $callback[0] ) : (string) $callback[0];
+		foreach ( (array) apply_filters( 'wcpc_purge_class_prefixes', [ 'WP_Rocket\\', 'CF\\', 'LiteSpeed\\' ] ) as $prefix ) {
+			if ( 0 === strpos( $class, (string) $prefix ) && preg_match( '/purge|clean/i', $callback[1] ) ) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+/**
+ * Detaches the page-cache purge callbacks from the hooks a permanent product deletion fires, for the rest of
+ * this request, and returns them so wcpc_reattach_purges() can put them back. Only used while emptying the
+ * Trash: trashed products are on no public page, so their deletion changes no cached page.
+ */
+function wcpc_detach_purges(): array {
+	global $wp_filter;
+
+	if ( ! apply_filters( 'wcpc_skip_cache_purge_on_empty', true ) ) {
+		return [];
+	}
+
+	$hooks = [
+		'wp_trash_post', 'before_delete_post', 'delete_post', 'deleted_post', 'after_delete_post', 'clean_post_cache',
+		'transition_post_status', 'edit_post', 'save_post', 'wp_update_comment_count', 'delete_attachment',
+		'woocommerce_delete_product', 'woocommerce_before_delete_product_variation', 'woocommerce_delete_product_variation',
+	];
+
+	$removed = [];
+	foreach ( $hooks as $hook ) {
+		if ( empty( $wp_filter[ $hook ] ) || ! $wp_filter[ $hook ] instanceof WP_Hook ) {
+			continue;
+		}
+		foreach ( $wp_filter[ $hook ]->callbacks as $priority => $callbacks ) {
+			foreach ( $callbacks as $callback ) {
+				if ( wcpc_is_purge_callback( $callback['function'] ) ) {
+					$removed[] = [ $hook, $callback['function'], (int) $priority, (int) $callback['accepted_args'] ];
+				}
+			}
+		}
+	}
+	foreach ( $removed as [ $hook, $function, $priority ] ) {
+		remove_filter( $hook, $function, $priority );
+	}
+	return $removed;
+}
+
+function wcpc_reattach_purges( array $removed ): void {
+	foreach ( $removed as [ $hook, $function, $priority, $accepted_args ] ) {
+		add_filter( $hook, $function, $priority, $accepted_args );
+	}
+}
+
+/**
  * Processes the next part of the approved snapshot. $mode: "move" | "empty"; $scope: "tool" | "all".
  */
 function wcpc_process_batch( string $mode, string $scope = 'tool' ): array {
@@ -222,6 +288,9 @@ function wcpc_process_batch( string $mode, string $scope = 'tool' ): array {
 	$tracked_add    = [];
 	$tracked_remove = [];
 	$deferred_was   = wp_defer_term_counting();
+	$comments_was   = wp_defer_comment_counting();
+	$detached       = [];
+	$work_seconds   = 0.0;
 
 	try {
 		// Re-read inside the lock, so a request that waited for the lock continues where the last one ended.
@@ -229,8 +298,14 @@ function wcpc_process_batch( string $mode, string $scope = 'tool' ): array {
 		$list     = $snapshot[ $list_key ];
 		$pos      = (int) $snapshot[ $pos_key ];
 
-		// Recount product category terms once per batch instead of after every product.
+		// Recount product category terms (and review counts) once per batch instead of after every product.
 		wp_defer_term_counting( true );
+		wp_defer_comment_counting( true );
+
+		// Trashed products are on no public page: their permanent deletion needs no page-cache purge.
+		if ( 'empty' === $mode ) {
+			$detached = wcpc_detach_purges();
+		}
 
 		for ( $n = 0; $pos < count( $list ) && $n < $max && microtime( true ) < $deadline; $n++ ) {
 			$id = (int) $list[ $pos ];
@@ -277,12 +352,14 @@ function wcpc_process_batch( string $mode, string $scope = 'tool' ): array {
 					continue;
 				}
 
+				$started = microtime( true );
 				$product = wc_get_product( $id );
 				if ( $product ) {
 					$product->delete( true );
 				} else {
 					wp_delete_post( $id, true );
 				}
+				$work_seconds += microtime( true ) - $started;
 
 				if ( get_post( $id ) ) {
 					$error = 'Nem törölhető termék: #' . $id;
@@ -298,9 +375,14 @@ function wcpc_process_batch( string $mode, string $scope = 'tool' ): array {
 		$error = 'Termék #' . ( $id ?? 0 ) . ': ' . $e->getMessage();
 	} finally {
 		try {
+			wcpc_reattach_purges( $detached );
 			wp_defer_term_counting( false );
 			if ( $deferred_was ) {
 				wp_defer_term_counting( true );
+			}
+			wp_defer_comment_counting( false );
+			if ( $comments_was ) {
+				wp_defer_comment_counting( true );
 			}
 
 			if ( isset( $snapshot, $pos ) ) {
@@ -321,14 +403,18 @@ function wcpc_process_batch( string $mode, string $scope = 'tool' ): array {
 	$total = isset( $list ) ? count( $list ) : 0;
 	$pos   = $pos ?? 0;
 
+	$deleted = count( $tracked_remove );
+
 	return [
-		'busy'      => false,
-		'changed'   => $changed,
-		'skipped'   => $skipped,
-		'processed' => $pos,
-		'total'     => $total,
-		'done'      => ! $error && $pos >= $total,
-		'error'     => $error,
+		'busy'            => false,
+		'changed'         => $changed,
+		'skipped'         => $skipped,
+		'processed'       => $pos,
+		'total'           => $total,
+		'done'            => ! $error && $pos >= $total,
+		'error'           => $error,
+		'ms_per_product'  => $deleted ? (int) round( 1000 * $work_seconds / $deleted ) : null,
+		'purges_detached' => count( $detached ),
 	];
 }
 
@@ -532,8 +618,9 @@ add_action(
 							let retries = 0;
 							let busyWaits = 0;
 							const show = suffix => {
+								const speed = last && last.ms_per_product ? ' · ~' + (last.ms_per_product / 1000).toLocaleString('hu-HU', { maximumFractionDigits: 1 }) + ' mp/termék' : '';
 								progress.textContent = label + ': ' + (last ? fmt(last.processed) + ' / ' + fmt(last.total) : '0') +
-									' feldolgozva' + (suffix || '');
+									' feldolgozva' + speed + (suffix || '');
 							};
 
 							try {
