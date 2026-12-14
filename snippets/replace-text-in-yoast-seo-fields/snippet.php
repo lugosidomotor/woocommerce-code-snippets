@@ -21,7 +21,10 @@
  * Safety: approval snapshot per user (24 h) with the exact old values; every field is re-read right before it
  * is written and skipped if it changed since the Dry run (compare-and-swap); Yoast's indexables are rebuilt for
  * every changed post / term, so the front end shows the new text at once; at most 50 fields and ~20 seconds
- * per request; shared owner-token maintenance lock (wc_maintenance_lock); server-side progress.
+ * per request; shared owner-token maintenance lock (wc_maintenance_lock); server-side progress. No page-cache
+ * purge per changed page (WP Rocket / Cloudflare / LiteSpeed purges are detached during a batch; on a real store
+ * they cost about a second per page and pushed a batch past the CDN timeout): purge the whole cache once at
+ * the end. Filter wcyr_skip_cache_purge (false keeps the per-page purges).
  * Usage: paste into WPCode / Code Snippets (PHP Snippet, Run Everywhere), run it, then deactivate it.
  */
 
@@ -308,6 +311,65 @@ function wcyr_create_snapshot( array $rule ): array {
 	];
 }
 
+/**
+ * Is this callback a page-cache purge of WP Rocket, the Cloudflare plugin or LiteSpeed Cache?
+ */
+function wcyr_is_purge_callback( $callback ): bool {
+	if ( is_string( $callback ) ) {
+		return in_array( $callback, [ 'rocket_clean_post', 'rocket_clean_term' ], true );
+	}
+	if ( is_array( $callback ) && isset( $callback[0], $callback[1] ) && is_string( $callback[1] ) ) {
+		$class = is_object( $callback[0] ) ? get_class( $callback[0] ) : (string) $callback[0];
+		foreach ( [ 'WP_Rocket\\', 'CF\\', 'LiteSpeed\\' ] as $prefix ) {
+			if ( 0 === strpos( $class, $prefix ) && preg_match( '/purge|clean/i', $callback[1] ) ) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+/**
+ * Detaches the page-cache purge callbacks from the hooks a field update can fire, for the rest of this request
+ * (filter wcyr_skip_cache_purge: false keeps them). Returns them for wcyr_reattach_purges().
+ */
+function wcyr_detach_purges(): array {
+	global $wp_filter;
+
+	if ( ! apply_filters( 'wcyr_skip_cache_purge', true ) ) {
+		return [];
+	}
+
+	$hooks = [
+		'clean_post_cache', 'save_post', 'edit_post', 'transition_post_status', 'added_post_meta', 'updated_post_meta',
+		'clean_term_cache', 'edit_term', 'edited_term', 'update_option_wpseo_taxonomy_meta', 'update_option_wpseo_titles',
+	];
+
+	$removed = [];
+	foreach ( $hooks as $hook ) {
+		if ( empty( $wp_filter[ $hook ] ) || ! $wp_filter[ $hook ] instanceof WP_Hook ) {
+			continue;
+		}
+		foreach ( $wp_filter[ $hook ]->callbacks as $priority => $callbacks ) {
+			foreach ( $callbacks as $callback ) {
+				if ( wcyr_is_purge_callback( $callback['function'] ) ) {
+					$removed[] = [ $hook, $callback['function'], (int) $priority, (int) $callback['accepted_args'] ];
+				}
+			}
+		}
+	}
+	foreach ( $removed as [ $hook, $function, $priority ] ) {
+		remove_filter( $hook, $function, $priority );
+	}
+	return $removed;
+}
+
+function wcyr_reattach_purges( array $removed ): void {
+	foreach ( $removed as [ $hook, $function, $priority, $accepted_args ] ) {
+		add_filter( $hook, $function, $priority, $accepted_args );
+	}
+}
+
 /** Rebuilds Yoast's indexable of a post or term, so its cached SEO data matches the changed field. */
 function wcyr_rebuild_indexable( int $id, string $type ): void {
 	if ( ! function_exists( 'YoastSEO' ) ) {
@@ -342,12 +404,19 @@ function wcyr_write_item( array $item ): string {
 		if ( get_post_meta( $id, $key, true ) !== $old || 'trash' === get_post_status( $id ) ) {
 			return 'skipped';
 		}
-		// Compare-and-swap: only a row that still holds the approved old value is updated.
+		// Compare-and-swap: only a row that still holds the approved old value is updated. Success is decided by
+		// reading the value back, not by $wpdb->last_error: other plugins' hooks run queries during the update.
 		$updated = update_post_meta( $id, $key, wp_slash( $new ), $old );
-		if ( '' !== (string) $wpdb->last_error ) {
-			return 'Adatbázis-hiba (#' . $id . ', ' . $key . '): ' . $wpdb->last_error;
+		wp_cache_delete( $id, 'post_meta' );
+		$after = get_post_meta( $id, $key, true );
+		if ( $updated && $after !== $old ) {
+			return 'changed';
 		}
-		return $updated ? 'changed' : 'skipped';
+		if ( $after === $old ) {
+			$db = (string) $wpdb->last_error;
+			return 'Nem sikerült menteni: #' . $id . ', ' . $key . ( '' !== $db ? ' (' . $db . ')' : '' );
+		}
+		return 'skipped'; // changed by someone else in the meantime
 	}
 
 	if ( 'term' === $kind ) {
@@ -419,12 +488,16 @@ function wcyr_process_batch(): array {
 	$changed  = 0;
 	$skipped  = 0;
 	$error    = null;
-	$touched  = [];
+	$detached = [];
 
 	try {
 		$snapshot = wcyr_get_snapshot(); // re-read inside the lock
 		$list     = $snapshot['items'];
 		$pos      = (int) $snapshot['pos'];
+
+		// No page-cache purge per changed page (about a second each on a real store, which pushed a batch past
+		// the CDN timeout): the whole page cache is purged once at the end, as the admin page says.
+		$detached = wcyr_detach_purges();
 
 		for ( $n = 0; $pos < count( $list ) && $n < $max && microtime( true ) < $deadline; $n++ ) {
 			$item   = $list[ $pos ];
@@ -434,7 +507,6 @@ function wcyr_process_batch(): array {
 				$changed++;
 				if ( 'setting' !== $item[0] ) {
 					wcyr_rebuild_indexable( (int) $item[1], $item[0] );
-					$touched[ $item[0] . ':' . $item[1] ] = $item;
 				}
 			} elseif ( 'skipped' === $result ) {
 				$skipped++;
@@ -448,17 +520,7 @@ function wcyr_process_batch(): array {
 		$error = 'Hiba: ' . $e->getMessage();
 	} finally {
 		try {
-			// Changed pages: object cache and page cache (WP Rocket listens to clean_post_cache).
-			foreach ( $touched as $item ) {
-				if ( 'post' === $item[0] ) {
-					clean_post_cache( (int) $item[1] );
-				} else {
-					clean_term_cache( (int) $item[1], $item[2] );
-					if ( function_exists( 'rocket_clean_term' ) ) {
-						rocket_clean_term( (int) $item[1], $item[2] );
-					}
-				}
-			}
+			wcyr_reattach_purges( $detached );
 			if ( isset( $snapshot, $pos ) ) {
 				$snapshot['pos']      = $pos;
 				$snapshot['changed'] += $changed;
@@ -530,7 +592,7 @@ add_action(
 						<button id="wcyr-csv" class="button" disabled>Lista letöltése (CSV)</button>
 					</p>
 					<p id="wcyr-snapshot-info" style="color:#50575e;">Még nincs jóváhagyott Dry run.</p>
-					<p style="color:#50575e;">A csere után ürítsd az oldal-gyorsítótárat (pl. WP Rocket, Cloudflare), hogy a látogatók is az új címeket lássák.</p>
+					<p style="color:#50575e;">A csere oldalanként nem üríti a gyorsítótárat (az lassú volna): a végén ürítsd egyszer a teljes oldal-gyorsítótárat (WP Rocket, Cloudflare), hogy a látogatók is az új címeket lássák.</p>
 					<h2 id="wcyr-progress">Első lépés: Dry run</h2>
 					<div id="wcyr-list"></div>
 
@@ -709,7 +771,7 @@ add_action(
 							} catch (error) {
 								failure = failure || error.message;
 							}
-							show(failure ? ' – HIBA: ' + failure + ' (a folytatáshoz kattints újra; a haladás a szerveren megmaradt)' : ' – KÉSZ! Ürítsd az oldal-gyorsítótárat.');
+							show(failure ? ' – HIBA: ' + failure + ' (a folytatáshoz kattints újra; a haladás a szerveren megmaradt)' : ' – KÉSZ! Most ürítsd a teljes oldal-gyorsítótárat (WP Rocket és Cloudflare).');
 							unlock();
 						};
 

@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 
-from e2e_lib import Session, check, failures, wp, wp_eval
+from e2e_lib import Session, check, failures, flag, wp, wp_eval
 
 admin = Session()
 admin.login()
@@ -121,7 +121,9 @@ wp_eval('global $wpdb; $wpdb->insert($wpdb->options, ["option_name" => "wc_maint
 check("a held maintenance lock answers busy", ajax("run")["data"].get("busy") is True)
 wp_eval('delete_option("wc_maintenance_lock");')
 
-# --- Replace --------------------------------------------------------------------------------------------------
+# --- Replace (the WP Rocket / Cloudflare doubles of test-fake-purgers.php record any purge) -----------------
+wp_eval('delete_option("e2e_purges");')
+flag("record-purges", True)
 last, changed, skipped = None, 0, 0
 for _ in range(50):
     last = ajax("run")["data"]
@@ -132,7 +134,12 @@ for _ in range(50):
     skipped += last.get("skipped", 0)
     if last.get("error") or last.get("done"):
         break
+flag("record-purges", False)
+purge_log = json.loads(wp_eval('echo wp_json_encode((array) get_option("e2e_purges", []));') or "[]")
+wp_eval('delete_option("e2e_purges");')
 check("replace finished without error", last.get("done") and not last.get("error"), str(last))
+check("no per-page cache purge during the replace", purge_log == [], str(purge_log[:8]))
+check("purges attached again afterwards", wp_eval('echo has_action("clean_post_cache", "rocket_clean_post") ? 1 : 0;') == "1")
 check("5 fields changed, the hand-edited one skipped", changed == 5 and skipped == 1, f"{changed} / {skipped}")
 check("product SEO title replaced", post_meta(ids["p1"], "_yoast_wpseo_title") == "Kanapé | Acme Shop", post_meta(ids["p1"], "_yoast_wpseo_title"))
 check("field edited after the Dry run left alone", post_meta(ids["p1"], "_yoast_wpseo_opengraph-title") == "Kézzel átírva | AcmeShop")
