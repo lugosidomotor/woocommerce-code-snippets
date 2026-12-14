@@ -35,6 +35,12 @@ Post content, product names and URLs are **not** touched.
   value.
 - **Yoast stays consistent.** After a post or term field changes, its Yoast *indexable* is rebuilt, so the
   page title, the social tags and the schema show the new text at once (after a page-cache purge). Template changes are read by Yoast directly.
+- **No page-cache purge per page.** The purge callbacks of WP Rocket, the Cloudflare plugin and LiteSpeed Cache
+  are detached during a batch and attached again afterwards: on a real store each per-page purge cost about a
+  second, and a batch of 50 changed products ran past Cloudflare's timeout (HTTP 524). Purge the whole page
+  cache once at the end. `add_filter( 'wcyr_skip_cache_purge', '__return_false' )` keeps the per-page purges.
+- **Write success is read back.** A field counts as changed only if it reads back with the new value; a failed
+  write stops the run with the field named, and other plugins' failing queries during the update cannot stop it.
 - **Time-boxed batches**: at most 50 fields and ~20 seconds per request (filters `wcyr_batch_size`,
   `wcyr_batch_seconds`); shared owner-token maintenance lock (`wc_maintenance_lock`); server-side progress, safe
   to click again after an interruption. A Dry run with more than 5,000 matches is refused (filter
