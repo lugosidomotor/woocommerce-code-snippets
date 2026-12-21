@@ -75,4 +75,9 @@ E2E_OUT="${OUT_DIR}" python3 test_purges.py || status=1
 wpc plugin install wordpress-seo --activate >/dev/null
 install_file "${REPO}/snippets/replace-text-in-yoast-seo-fields/snippet.php" replace-text-in-yoast-seo-fields.php
 E2E_OUT="${OUT_DIR}" python3 test_yoast_replace.py || status=1
+
+# PixelYourSite Free, pinned to the version the purchase-once snippet was tested with; the test installs the snippet.
+wpc plugin install pixelyoursite --version=11.4.9.1 --activate >/dev/null
+install_file test-pys-hooks.php zz-e2e-pys-hooks.php
+E2E_OUT="${OUT_DIR}" python3 test_pys_purchase_once.py || status=1
 exit "${status}"
