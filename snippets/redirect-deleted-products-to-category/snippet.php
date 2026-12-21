@@ -5,15 +5,20 @@
  * Path:         snippets/redirect-deleted-products-to-category/snippet.php
  * License:      GPL-2.0-or-later
  *
- * Recovers visitors who land on product URLs that no longer exist, by sending them to the most relevant
- * category that still has products they can buy. Resolution order for a front-end 404 (GET / HEAD):
+ * Recovers visitors who land on product (and product category) URLs that no longer exist, by sending them to
+ * the most relevant category that still has products they can buy. Resolution order for a front-end 404
+ * (GET / HEAD):
  *
  *   1. Administrator redirect (manual entry: target URL / category, or 410).
  *   2. Registry: product URLs recorded when a published product was trashed, unpublished or deleted
  *      (plus back-filled and imported historical URLs), with the product's category chain.
  *        trashed / unpublished → 302,  deleted / imported from a confirmed source → 301,
  *        nothing related left → 410;  imported from an uncertain source → 302 (never 410)
- *   3. Historical URL heuristic (on by default): for UNRECORDED URLs under the product permalink base
+ *   3a. Deleted categories (on by default): for 404 URLs under the product category base
+ *      (e.g. /product-category/…/deleted-subcategory/), the longest existing category prefix → its deepest
+ *      category with purchasable products. Status 301 by default (configurable 302). Self-healing: the
+ *      redirect only exists while the URL is a 404, so a re-created category is served again at once.
+ *   3b. Historical URL heuristic (on by default): for UNRECORDED URLs under the product permalink base
  *      (e.g. /shop/%product_cat%/…), the longest existing category prefix is resolved parent by parent,
  *      and the deepest category (at least the configured depth) with purchasable products is chosen.
  *      Status 302 by default (configurable 301).
@@ -29,6 +34,7 @@
  *
  * Filters:
  *   wc_deleted_product_redirect_heuristic (bool)   enable / disable the historical heuristic
+ *   wc_deleted_product_redirect_categories (bool)  enable / disable the deleted-category redirects
  *   wc_deleted_product_redirect_target (string, object) change a destination; '' keeps 404 / 410
  *   wcdpr_allowed_params (array)                   marketing parameter allowlist (`utm_*` wildcards);
  *                                                  cart, nonce, auth and redirect parameters are always denied
@@ -57,6 +63,9 @@ function wcdpr_defaults(): array {
 		'heuristic_status'      => 302,
 		'heuristic_min_depth'   => 2,
 		'heuristic_max_unknown' => 3,
+		'category'              => 1,
+		'category_status'       => 301,
+		'category_min_depth'    => 1,
 		'notice'                => 1,
 		'stats'                 => 1,
 		'retention_days'        => 30,
@@ -72,6 +81,9 @@ function wcdpr_settings(): array {
 	$s['heuristic_status']      = 301 === (int) $s['heuristic_status'] ? 301 : 302;
 	$s['heuristic_min_depth']   = max( 1, min( 5, (int) $s['heuristic_min_depth'] ) );
 	$s['heuristic_max_unknown'] = max( 1, min( 5, (int) $s['heuristic_max_unknown'] ) );
+	$s['category']              = (bool) apply_filters( 'wc_deleted_product_redirect_categories', (bool) $s['category'] );
+	$s['category_status']       = 302 === (int) $s['category_status'] ? 302 : 301;
+	$s['category_min_depth']    = max( 1, min( 5, (int) $s['category_min_depth'] ) );
 	$s['notice']                = (bool) $s['notice'];
 	$s['stats']                 = (bool) $s['stats'];
 	$s['retention_days']        = max( 1, min( 365, (int) $s['retention_days'] ) );
@@ -354,6 +366,26 @@ function wcdpr_split_product_path( array $segments ): ?array {
 	return count( $rest ) >= 2 ? $rest : null;
 }
 
+/**
+ * Category segments of a normalized path under the product category base (e.g. "product-category"),
+ * or null when the URL is not under it (or is the bare base itself).
+ */
+function wcdpr_split_category_path( array $segments ): ?array {
+	$structure = wc_get_permalink_structure();
+	$base      = trim( (string) ( $structure['category_rewrite_slug'] ?? '' ), '/' );
+	if ( '' === $base ) {
+		return null;
+	}
+
+	$base_segs = explode( '/', wcdpr_normalize( $base ) );
+	if ( array_slice( $segments, 0, count( $base_segs ) ) !== $base_segs ) {
+		return null;
+	}
+
+	$rest = array_slice( $segments, count( $base_segs ) );
+	return $rest ? $rest : null;
+}
+
 /* =================================================================================================
  * Destination cache: bounded keys (the category map and real category chains only, never raw URLs),
  * unique generation tokens for invalidation, errors never cached, stale value served while recomputing
@@ -570,6 +602,39 @@ function wcdpr_heuristic_resolve( array $segments, array $settings ): array {
 		return [ 'target' => '', 'product_like' => true, 'error' => true ];
 	}
 	return [ 'target' => $target, 'product_like' => true, 'error' => false ];
+}
+
+/**
+ * Deleted category URL: a 404 under the product category base (e.g. /product-category/a/b/deleted/).
+ * The longest existing category prefix is resolved parent by parent, and the deepest category of it
+ * (at least the configured depth) with purchasable products is chosen, exactly like for product URLs.
+ * The redirect exists only while the URL is a 404: once the category exists again (even empty),
+ * WordPress serves it and nothing here runs.
+ * Returns ['target' => url|'', 'category_like' => bool, 'error' => bool].
+ */
+function wcdpr_category_resolve( array $segments, array $settings ): array {
+	$rest = wcdpr_split_category_path( $segments );
+	if ( null === $rest ) {
+		return [ 'target' => '', 'category_like' => false, 'error' => false ];
+	}
+
+	$chain = wcdpr_prefix_chain( $rest );
+	if ( is_wp_error( $chain ) ) {
+		return [ 'target' => '', 'category_like' => true, 'error' => true ];
+	}
+	$unknown = count( $rest ) - count( $chain );
+	if ( ! $unknown ) {
+		return [ 'target' => '', 'category_like' => false, 'error' => false ]; // Every level exists: not a deleted category.
+	}
+	if ( $unknown > $settings['heuristic_max_unknown'] || count( $chain ) < $settings['category_min_depth'] ) {
+		return [ 'target' => '', 'category_like' => true, 'error' => false ];
+	}
+
+	$target = wcdpr_target_for_chain( $chain, $settings['category_min_depth'] );
+	if ( is_wp_error( $target ) ) {
+		return [ 'target' => '', 'category_like' => true, 'error' => true ];
+	}
+	return [ 'target' => $target, 'category_like' => true, 'error' => false ];
 }
 
 /* =================================================================================================
@@ -1137,7 +1202,7 @@ function wcdpr_follow_chain( array $res, string $norm, array $settings ): ?array
 
 /**
  * Resolves a request. Returns null (leave the 404), or
- * ['kind' => manual|registry|heuristic, 'status' => int, 'target' => url|'', 'notice' => gone|moved|'', 'row' => object|null].
+ * ['kind' => manual|registry|category|heuristic, 'status' => int, 'target' => url|'', 'notice' => gone|moved|'', 'row' => object|null].
  */
 function wcdpr_resolve( array $ctx, array $settings ): ?array {
 	$row = wcdpr_lookup( $ctx['norm'] );
@@ -1151,17 +1216,36 @@ function wcdpr_resolve( array $ctx, array $settings ): ?array {
 		return $res ? wcdpr_follow_chain( $res, $ctx['norm'], $settings ) : null;
 	}
 
-	if ( ! $settings['heuristic'] ) {
-		return null;
-	}
-	$h = wcdpr_heuristic_resolve( $ctx['segments'], $settings );
-	if ( '' === $h['target'] ) {
-		if ( $h['product_like'] && ! $h['error'] ) {
-			wcdpr_stat_unresolved( $ctx['relative'] );
+	$unresolved = false;
+
+	// Deleted category URLs (only URLs under the product category base).
+	if ( $settings['category'] ) {
+		$c = wcdpr_category_resolve( $ctx['segments'], $settings );
+		if ( '' !== $c['target'] ) {
+			return [ 'kind' => 'category', 'status' => $settings['category_status'], 'target' => $c['target'], 'notice' => 'moved', 'row' => null ];
 		}
-		return null;
+		if ( $c['error'] ) {
+			return null;
+		}
+		$unresolved = $c['category_like'];
 	}
-	return [ 'kind' => 'heuristic', 'status' => $settings['heuristic_status'], 'target' => $h['target'], 'notice' => 'moved', 'row' => null ];
+
+	// Historical product URLs (only URLs under the product base).
+	if ( $settings['heuristic'] ) {
+		$h = wcdpr_heuristic_resolve( $ctx['segments'], $settings );
+		if ( '' !== $h['target'] ) {
+			return [ 'kind' => 'heuristic', 'status' => $settings['heuristic_status'], 'target' => $h['target'], 'notice' => 'moved', 'row' => null ];
+		}
+		if ( $h['error'] ) {
+			return null;
+		}
+		$unresolved = $unresolved || $h['product_like'];
+	}
+
+	if ( $unresolved ) {
+		wcdpr_stat_unresolved( $ctx['relative'] );
+	}
+	return null;
 }
 
 /**
@@ -1217,7 +1301,7 @@ add_action(
 			return;
 		}
 
-		$row    = $res['row'] ?: (object) [ 'state' => 'heuristic', 'path' => $ctx['relative'], 'method' => 'heuristic' ];
+		$row    = $res['row'] ?: (object) [ 'state' => $res['kind'], 'path' => $ctx['relative'], 'method' => $res['kind'] ];
 		$target = '' !== $res['target'] ? (string) apply_filters( 'wc_deleted_product_redirect_target', $res['target'], $row ) : '';
 
 		if ( '' === $target ) {
@@ -1672,6 +1756,9 @@ add_action(
 				'heuristic_status'      => 301 === (int) ( $_POST['heuristic_status'] ?? 302 ) ? 301 : 302,
 				'heuristic_min_depth'   => max( 1, min( 5, (int) ( $_POST['heuristic_min_depth'] ?? 2 ) ) ),
 				'heuristic_max_unknown' => max( 1, min( 5, (int) ( $_POST['heuristic_max_unknown'] ?? 3 ) ) ),
+				'category'              => empty( $_POST['category'] ) ? 0 : 1,
+				'category_status'       => 302 === (int) ( $_POST['category_status'] ?? 301 ) ? 302 : 301,
+				'category_min_depth'    => max( 1, min( 5, (int) ( $_POST['category_min_depth'] ?? 1 ) ) ),
 				'notice'                => empty( $_POST['notice'] ) ? 0 : 1,
 				'stats'                 => empty( $_POST['stats'] ) ? 0 : 1,
 				'retention_days'        => max( 1, min( 365, (int) ( $_POST['retention_days'] ?? 30 ) ) ),
@@ -2063,7 +2150,10 @@ function wcdpr_admin_page(): void {
 				<tr><th>Régi URL-ek felismerése</th><td><label><input type="checkbox" name="heuristic" value="1" <?php checked( (bool) ( ( (array) get_option( 'wcdpr_settings', [] ) )['heuristic'] ?? 1 ) ); ?>> Nem rögzített, régi termék-URL-ek átirányítása a legközelebbi kategóriára</label></td></tr>
 				<tr><th>Státuszkód (felismert régi URL)</th><td><select name="heuristic_status"><option value="302" <?php selected( $settings['heuristic_status'], 302 ); ?>>302 – ideiglenes (ajánlott)</option><option value="301" <?php selected( $settings['heuristic_status'], 301 ); ?>>301 – végleges</option></select></td></tr>
 				<tr><th>Legalább ilyen mély kategóriára</th><td><input type="number" min="1" max="5" name="heuristic_min_depth" value="<?php echo (int) $settings['heuristic_min_depth']; ?>"> <span class="description">2 = pl. Bútorok › Fotelek; a főkategória túl általános.</span></td></tr>
-				<tr><th>Legfeljebb ennyi ismeretlen szint</th><td><input type="number" min="1" max="5" name="heuristic_max_unknown" value="<?php echo (int) $settings['heuristic_max_unknown']; ?>"> <span class="description">A termék slugja is beleszámít.</span></td></tr>
+				<tr><th>Legfeljebb ennyi ismeretlen szint</th><td><input type="number" min="1" max="5" name="heuristic_max_unknown" value="<?php echo (int) $settings['heuristic_max_unknown']; ?>"> <span class="description">Termék-URL-nél a termék slugja is beleszámít; kategória-URL-nél a hiányzó kategóriaszintek száma.</span></td></tr>
+				<tr><th>Törölt kategóriák</th><td><label><input type="checkbox" name="category" value="1" <?php checked( (bool) ( ( (array) get_option( 'wcdpr_settings', [] ) )['category'] ?? 1 ) ); ?>> Nem létező kategória-URL-ek (pl. törölt alkategória) átirányítása a legközelebbi élő szülőkategóriára</label><p class="description">Csak 404-es címeken fut: ha a kategória újra létrejön, az oldala azonnal újra elérhető, átirányítás nélkül.</p></td></tr>
+				<tr><th>Státuszkód (törölt kategória)</th><td><select name="category_status"><option value="301" <?php selected( $settings['category_status'], 301 ); ?>>301 – végleges (ajánlott)</option><option value="302" <?php selected( $settings['category_status'], 302 ); ?>>302 – ideiglenes</option></select></td></tr>
+				<tr><th>Legalább ilyen mély kategóriára (törölt kategória)</th><td><input type="number" min="1" max="5" name="category_min_depth" value="<?php echo (int) $settings['category_min_depth']; ?>"> <span class="description">1 = egy törölt második szintű kategória a főkategóriára mehet.</span></td></tr>
 				<tr><th>Tájékoztató sáv</th><td><label><input type="checkbox" name="notice" value="1" <?php checked( $settings['notice'] ); ?>> Üzenet a célkategória oldalán (csak átirányítás után)</label></td></tr>
 				<tr><th>Statisztika</th><td><label><input type="checkbox" name="stats" value="1" <?php checked( $settings['stats'] ); ?>> Mintavételes találatszámlálás</label> &nbsp; Megőrzés: <input type="number" min="1" max="365" name="retention_days" value="<?php echo (int) $settings['retention_days']; ?>"> nap</td></tr>
 				<tr><th>Továbbvitt paraméterek</th><td><input type="text" class="large-text" name="params" value="<?php echo esc_attr( $settings['params'] ); ?>"><p class="description">Vesszővel elválasztva; a <code>utm_*</code> minden utm_ paramétert enged. Kosár-, rendelés-, nonce-, munkamenet-, belépési és átirányítási paraméter (pl. add-to-cart, redirect_to, token) itt sem engedélyezhető.</p></td></tr>
@@ -2180,7 +2270,7 @@ function wcdpr_admin_overview( array $settings ): void {
 
 	$cutoff  = gmdate( 'Y-m-d H:i:s', time() - $settings['retention_days'] * DAY_IN_SECONDS );
 	$stats   = wcdpr_ready() ? wcdpr_rows( 'SELECT kind, SUM(hits) AS n FROM ' . wcdpr_stats_table() . " WHERE kind LIKE 'day\\_%%' AND last_hit >= %s GROUP BY kind", [ $cutoff ] ) : [];
-	$sum     = [ 'manual' => 0, 'registry' => 0, 'heuristic' => 0 ];
+	$sum     = [ 'manual' => 0, 'registry' => 0, 'category' => 0, 'heuristic' => 0 ];
 	foreach ( $stats as $s ) {
 		$sum[ substr( (string) $s->kind, 4 ) ] = (int) $s->n;
 	}
@@ -2214,6 +2304,7 @@ function wcdpr_admin_overview( array $settings ): void {
 			<?php endif; ?>
 		</td></tr>
 		<tr><td>Régi URL-ek felismerése</td><td><?php echo $settings['heuristic'] ? 'Bekapcsolva (' . (int) $settings['heuristic_status'] . ', min. mélység ' . (int) $settings['heuristic_min_depth'] . ')' : 'Kikapcsolva'; ?></td></tr>
+		<tr><td>Törölt kategóriák</td><td><?php echo $settings['category'] ? 'Bekapcsolva (' . (int) $settings['category_status'] . ', min. mélység ' . (int) $settings['category_min_depth'] . ')' : 'Kikapcsolva'; ?></td></tr>
 		<tr><td>Tartós objektum-gyorsítótár</td><td><?php echo wp_using_ext_object_cache() ? 'Igen' : 'Nem (a célok kérésenként számolódnak)'; ?></td></tr>
 	</tbody></table>
 	<?php if ( ! wcdpr_ready() || 'done' !== $backfill ) : ?>
@@ -2233,13 +2324,14 @@ function wcdpr_admin_overview( array $settings ): void {
 	<table class="widefat striped" style="max-width:900px;" id="wcdpr-daily"><tbody>
 		<tr><td>Kézi</td><td><?php echo (int) $sum['manual']; ?></td></tr>
 		<tr><td>Nyilvántartás / import</td><td><?php echo (int) $sum['registry']; ?></td></tr>
+		<tr><td>Törölt kategória</td><td><?php echo (int) $sum['category']; ?></td></tr>
 		<tr><td>Felismert régi URL</td><td><?php echo (int) $sum['heuristic']; ?></td></tr>
 	</tbody></table>
 
 	<?php
 	$lists = [
-		'redirected' => [ 'Leggyakrabban kért régi termék-URL-ek (átirányítva)', 'Ezekre a megszűnt termékekre van a legnagyobb kereslet: érdemes lehet visszahozni vagy cseretermékre irányítani őket.', 'Cseretermék / cél megadása' ],
-		'unresolved' => [ 'Nem feloldható termék-URL-ek', 'Termékszerű címek, amelyekhez nem találtunk megfelelő kategóriát (404 maradt).', 'Átirányítás megadása' ],
+		'redirected' => [ 'Leggyakrabban kért régi termék- és kategória-URL-ek (átirányítva)', 'Ezekre a megszűnt termékekre és kategóriákra van a legnagyobb kereslet: érdemes lehet visszahozni vagy cseretermékre / más kategóriára irányítani őket.', 'Cseretermék / cél megadása' ],
+		'unresolved' => [ 'Nem feloldható termék- és kategória-URL-ek', 'Termék- vagy kategóriaszerű címek, amelyekhez nem találtunk megfelelő kategóriát (404 maradt).', 'Átirányítás megadása' ],
 	];
 	foreach ( $lists as $kind => $meta ) :
 		$rows = wcdpr_ready() ? wcdpr_rows( 'SELECT path, hits, last_hit FROM ' . wcdpr_stats_table() . ' WHERE kind = %s AND last_hit >= %s ORDER BY hits DESC, last_hit DESC LIMIT 30', [ $kind, $cutoff ] ) : [];

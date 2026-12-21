@@ -43,7 +43,8 @@ def sql(query):
 def settings(**changes):
     html = admin.admin_html("page=wc-deleted-product-urls&tab=settings", "wcdpr_save_settings")
     nonce = admin.form_nonce(html, "wcdpr_save_settings")
-    current = {"heuristic": "1", "heuristic_status": "302", "heuristic_min_depth": "2", "heuristic_max_unknown": "3", "notice": "1", "stats": "1", "retention_days": "30",
+    current = {"heuristic": "1", "heuristic_status": "302", "heuristic_min_depth": "2", "heuristic_max_unknown": "3",
+               "category": "1", "category_status": "301", "category_min_depth": "1", "notice": "1", "stats": "1", "retention_days": "30",
                "params": "gclid,gbraid,wbraid,dclid,gclsrc,fbclid,msclkid,ttclid,_gl,utm_*"}
     current.update({k: str(v) for k, v in changes.items()})
     fields = {"action": "wcdpr_save_settings", "_wpnonce": nonce}
@@ -135,6 +136,60 @@ settings()
 flag("heuristic-off", True)
 expect("GET", "/shop/hist/hist-fotelek/regi-filter/", 404, None, "(heuristic switched off by filter)")
 flag("heuristic-off", False)
+
+# ------------------------------------------------------------------------------------------------
+# Deleted category URLs (404 under the category base -> closest live parent, 301 by default)
+# ------------------------------------------------------------------------------------------------
+expect("GET", "/product-category/hist/hist-fotelek/torolt-alkat/", 301, "/product-category/hist/hist-fotelek/", "(deleted subcategory -> parent)", fragment="wcdpr-moved")
+expect("GET", "/product-category/hist/hist-fotelek/t1/t2/", 301, "/product-category/hist/hist-fotelek/", "(2 missing levels)")
+expect("GET", "/product-category/hist/t1/t2/t3/t4/", 404, None, "(4 missing levels: too speculative)")
+expect("GET", "/product-category/hist/torolt-kat/", 301, "/product-category/hist/", "(deleted 2nd-level category -> top level, min depth 1)")
+expect("GET", "/product-category/hist/hist-oos/torolt/", 301, "/product-category/hist/", "(parent without purchasable products is skipped)")
+expect("GET", "/product-category/hist/hist-szekek/hist-kira/torolt/", 301, "/product-category/hist/hist-szekek/", "(same slug in another branch is not a match)")
+expect("GET", "/product-category/nincs-ilyen-fokat/", 404, None, "(unknown top-level category)")
+expect("GET", "/product-category/hist/hist-oos/", 200, None, "(existing category without purchasable products is never redirected)")
+expect("GET", "/product-category/hist/hist-fotelek/hist-kira/", 200, None, "(live category untouched)")
+expect("GET", "/product-category/hist/torolt-kat/page/2/", 404, None, "(pagination of a deleted category)")
+st, loc, _, _ = raw("GET", "/product-category/hist/torolt-kat/feed/")
+check("feeds of deleted categories are never redirected", st not in (301, 302), f"{st} {loc}")
+expect("POST", "/product-category/hist/torolt-kat/", 404, None, "(POST)")
+expect("HEAD", "/product-category/hist/hist-fotelek/torolt-alkat/", 301, "/product-category/hist/hist-fotelek/")
+st, loc, cc, _ = raw("GET", "/product-category/hist/torolt-kat/?gclid=K1&utm_source=fb&add-to-cart=5&redirect_to=x")
+check("deleted category: click IDs kept, unsafe parameters dropped, never cached", st == 301 and "gclid=K1" in loc and "utm_source=fb" in loc and "add-to-cart" not in loc and "redirect_to" not in loc and "no-store" in cc, (st, loc, cc))
+st, loc, cc, _ = raw("GET", "/product-category/hist/torolt-kat-cc/")
+check("deleted category 301 without parameters: private, short browser cache only", st == 301 and "private" in cc and "max-age=3600" in cc and "no-store" not in cc, (st, cc))
+check("deleted category unresolved URL is reported", sql(f"SELECT path FROM {STATS} WHERE kind = 'unresolved' AND path LIKE 'product-category/hist/t1/%'"))
+
+# Self-healing: the redirect only exists while the URL is a 404
+expect("GET", "/product-category/hist/hist-szekek/ujra-kat/", 301, "/product-category/hist/hist-szekek/", "(before the category is re-created)")
+cat("Újra", "ujra-kat", "hist-szekek")
+expect("GET", "/product-category/hist/hist-szekek/ujra-kat/", 200, None, "(re-created, still empty category is served again)")
+wp_eval('wp_delete_term(get_term_by("slug", "ujra-kat", "product_cat")->term_id, "product_cat");')
+expect("GET", "/product-category/hist/hist-szekek/ujra-kat/", 301, "/product-category/hist/hist-szekek/", "(deleted again: redirect again)")
+
+# Settings and switches (independent of the product heuristic)
+settings(heuristic=0)
+expect("GET", "/product-category/hist/hist-fotelek/torolt-h0/", 301, "/product-category/hist/hist-fotelek/", "(product heuristic off: categories still redirected)")
+settings(category_status=302)
+expect("GET", "/product-category/hist/hist-fotelek/torolt-302/", 302, "/product-category/hist/hist-fotelek/", "(category status set to 302)")
+settings(category_min_depth=2)
+expect("GET", "/product-category/hist/torolt-md2/", 404, None, "(below the configured minimum depth)")
+expect("GET", "/product-category/hist/hist-fotelek/torolt-md2/", 301, "/product-category/hist/hist-fotelek/", "(at the configured minimum depth)")
+settings(category=0)
+expect("GET", "/product-category/hist/hist-fotelek/torolt-off/", 404, None, "(category redirects switched off in settings)")
+expect("GET", "/shop/hist/hist-fotelek/regi-cat-off/", 302, "/product-category/hist/hist-fotelek/", "(product heuristic unaffected)")
+settings()
+flag("category-off", True)
+expect("GET", "/product-category/hist/hist-fotelek/torolt-filter/", 404, None, "(category redirects switched off by filter)")
+flag("category-off", False)
+
+# An administrator entry for a category URL wins over the automatic rule
+save_redirect(source="/product-category/hist/kezi-kat-forras/", target="/product-category/hist/hist-szekek/", status="302")
+expect("GET", "/product-category/hist/kezi-kat-forras/", 302, "/product-category/hist/hist-szekek/", "(administrator entry for a category URL)", fragment="")
+
+check("deleted-category redirects are counted", int((sql(f"SELECT SUM(hits) AS n FROM {STATS} WHERE kind = 'day_category'") or [{}])[0].get("n") or 0) >= 10)
+html = admin.admin_html("page=wc-deleted-product-urls", "wcdpr-health")
+check("overview shows the category rule and its counter", "Törölt kategóriák</td><td>Bekapcsolva (301, min. mélység 1)" in html and re.search(r"<td>Törölt kategória</td><td>[1-9]", html))
 
 # ------------------------------------------------------------------------------------------------
 # Marketing parameters and caching

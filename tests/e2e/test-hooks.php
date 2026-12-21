@@ -48,6 +48,7 @@ add_action(
 
 // Redirect snippet switches.
 add_filter( 'wc_deleted_product_redirect_heuristic', static fn ( $on ) => $e2e_flag( 'heuristic-off' ) ? false : $on );
+add_filter( 'wc_deleted_product_redirect_categories', static fn ( $on ) => $e2e_flag( 'category-off' ) ? false : $on );
 add_filter( 'wcdpr_stats_sample_rate', static fn () => 1 ); // Deterministic counters in tests.
 add_filter( 'wcdpr_stats_prune_rate', static fn () => 1 );
 add_filter( 'wcdpr_stats_max_urls', static fn () => 100 );

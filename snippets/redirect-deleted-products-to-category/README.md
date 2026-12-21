@@ -9,6 +9,14 @@ Visitors keep arriving at product URLs that no longer exist: from Google, Facebo
   nothing specific enough left                  ->  404 (or 410 for a confirmed deletion)
 ```
 
+**Deleted categories** are covered too: a category URL that is now a `404` goes to its closest live parent, and only for as long as it is a `404`:
+
+```text
+/product-category/butor/fotelek/kira/
+  "kira" deleted           ->  301 /product-category/butor/fotelek/
+  "kira" created again     ->  200, the category page itself (no redirect)
+```
+
 It pairs with [`clean-draft-and-out-of-stock-products`](../clean-draft-and-out-of-stock-products/) and [`clean-empty-product-categories`](../clean-empty-product-categories/).
 
 ---
@@ -22,7 +30,8 @@ For a front-end `GET` / `HEAD` request that WordPress has already resolved as **
 | 1 | **Administrator redirect** (manual entry: URL, category, or 410) | Its status (default `301`) |
 | 2 | **Registry**: URLs recorded when a published product was trashed, unpublished, or deleted, plus back-filled trashed products | `302` while the product can come back (trashed / unpublished), `301` after deletion, `410` when no related category with products is left |
 | 2b | **Imported URLs**, by source confidence | *Confirmed* (old product feed, catalog export): like a deleted product, `301` / `410`. *Uncertain* (Search Console, logs): like a recognised historical URL, `302` / `404`, never `410` |
-| 3 | **Historical heuristic** (on by default), for unrecorded URLs under the product permalink base | Configurable, **`302` by default** |
+| 3a | **Deleted categories** (on by default), for `404` URLs under the product category base (`/product-category/…`) | Configurable, **`301` by default** |
+| 3b | **Historical heuristic** (on by default), for unrecorded URLs under the product permalink base | Configurable, **`302` by default** |
 | 4 | Nothing meaningful | The original `404` stays |
 
 Three rules apply across all sources:
@@ -47,6 +56,22 @@ Three rules apply across all sources:
 
 > **Limitation:** the heuristic cannot tell a deleted product from a mistyped or made-up slug under a real category; both are sent to that category. This trade-off favours recovering real visitors, and it is why heuristic redirects default to `302`.
 
+### Deleted categories
+
+Category URLs break when a subcategory is deleted (for example by [`clean-empty-product-categories`](../clean-empty-product-categories/)), merged, or renamed. They stay in search results, menus of other sites, and old ads.
+
+1. Only URLs under the WooCommerce category base (`product-category` by default) that WordPress already answered with **`404`**. A category that exists, **even an empty one**, is a normal page and is never touched.
+2. The longest existing category prefix is resolved from the root, parent by parent, exactly like for product URLs. A category with the same slug in another branch is never chosen.
+3. Up to **3 missing levels** (the same *maximum unknown segments* setting).
+4. Starting from the deepest matched category and moving up, the first one with a purchasable product is chosen, at least at the **minimum depth** of this rule (default `1`: a deleted second-level category may lead to its top-level category).
+5. Pagination (`/page/2/`) and feeds of deleted categories are left alone.
+
+**Self-healing.** Nothing is stored for these redirects. They are computed only while the URL answers `404`, so when a category with the same slug and parent is created again (by hand or by a product import), its page is served immediately, with no rule to remove. This is the difference from a CDN or `.htaccess` rule, which would keep hiding the re-created category.
+
+**Why `301` by default.** Unlike a product URL, a category URL that answers `404` was, in practice, a real category that was deleted or renamed, and the `301` moves its search signals to the parent. Browsers may keep it for at most one hour (`Cache-Control: private, max-age=3600`), so a re-created category reaches returning visitors quickly. Choose `302` if categories come and go often.
+
+An administrator redirect for a category URL (**Átirányítások**) still wins, for example to send a renamed category to its new URL instead of the parent.
+
 ---
 
 ## Installation
@@ -65,7 +90,10 @@ No manual database steps, Composer, or server configuration are needed.
 | Historical URL heuristic | on | Also the `wc_deleted_product_redirect_heuristic` filter |
 | Heuristic status | `302` | `301` makes search engines replace the old URL permanently (see SEO notes) |
 | Minimum destination depth | `2` | `1` would also allow top-level categories; also used for *uncertain* imported URLs |
-| Maximum unknown segments | `3` | Includes the product slug |
+| Maximum unknown segments | `3` | Includes the product slug; for category URLs, the number of missing category levels |
+| Deleted categories | on | Also the `wc_deleted_product_redirect_categories` filter |
+| Deleted category status | `301` | `302` if deleted categories are often re-created |
+| Deleted category minimum depth | `1` | `2` keeps deleted second-level categories at `404` instead of sending them to a top-level category |
 | Destination notice | on | Dismissible notice on the category page, only after a redirect |
 | Statistics | on, 30 days | Sampled counters (1 in 10, `wcdpr_stats_sample_rate`); 30–90 days is a sensible range |
 | Forwarded parameters | `gclid, gbraid, wbraid, dclid, gclsrc, fbclid, msclkid, ttclid, _gl, utm_*` | Allowlist (`utm_*` is a prefix wildcard), always combined with a fixed denylist |
@@ -75,9 +103,9 @@ No manual database steps, Composer, or server configuration are needed.
 - **Áttekintés** (overview):
   - registry health, back-fill progress with a retry button, the last failed registry writes (with a clear button), and whether a persistent object cache is in use;
   - entry counts by method and state;
-  - estimated redirect counts per source;
-  - **most requested old product URLs** that were redirected: the discontinued products with the most demand, each with a link to set a replacement product or another target;
-  - **unresolved product-like URLs** (the `404`s), each with a *create redirect* link.
+  - estimated redirect counts per source (administrator, registry / import, deleted category, heuristic);
+  - **most requested old product and category URLs** that were redirected: the discontinued products and categories with the most demand, each with a link to set a replacement product or another target;
+  - **unresolved product- and category-like URLs** (the `404`s), each with a *create redirect* link.
 - **Átirányítások** (redirects):
   - search and filter by method or disabled state;
   - edit any entry: target URL or category (`term:ID`, survives renames), status `301` / `302` / `410` / automatic;
@@ -195,11 +223,12 @@ No manual database steps, Composer, or server configuration are needed.
 
 ## Tested Behaviour
 
-The [end-to-end suite](../../tests/e2e/) (WordPress + WooCommerce + MariaDB in Docker; 177 checks across both suites, run in CI on every push) covers, among others:
+The [end-to-end suite](../../tests/e2e/) (WordPress + WooCommerce + MariaDB in Docker; 250 checks across both suites, run in CI on every push) covers, among others:
 
 | Area | Covered |
 | :--- | :--- |
 | Historical URLs | Never-recorded URLs; deleted category → parent; 2–3 missing levels; too many missing levels (`404`); out-of-stock-only and price-less-only categories; products only in subcategories / on backorder; same slug in another branch; top level below minimum depth; unknown category; numeric slugs, files, control characters, over-long URLs; switching the heuristic off (setting and filter); `301` setting |
+| Deleted categories | Deleted subcategory → parent (`301`, notice); 2 missing levels; 4 missing levels (`404`); deleted second-level category → top level; parent without purchasable products skipped; same slug in another branch; unknown top level; existing empty category and live category untouched; pagination, feeds and `POST` excluded; `HEAD`; marketing parameters and cache headers; unresolved report; **re-created category served again, deleted again → redirect again**; independent of the product heuristic; `302` and minimum-depth settings; switched off by setting and filter; administrator entry wins; counters and overview |
 | Registry | Trash → `302`, unpublish → `302`, delete → `301`, deleted destination category → parent, nothing left → `410`; back-fill of products trashed before activation; failed deletion keeps the state; restore / republish removes the entry; unsupported permalink structure |
 | Administrator | Override of a registry entry; category target; `410`; disable → `404` without fallback; external, protocol-relative, and chained targets rejected; reverse chains and chain-forming re-enables refused; replacement product deleted later → one redirect to its category; loop inserted directly in the database → `404`; CSV export |
 | Marketing | Google, Meta, Microsoft, TikTok click IDs and all `utm_*` kept; unsafe parameters dropped; denylist wins over a broad allowlist entry and cannot be saved; UTF-8 and special characters encoded; CRLF injection and over-long values dropped; no leakage between visitors; identical answers for browsers, Googlebot, AdsBot, and Meta crawlers; notice script has no tracking calls and no history changes |
@@ -219,7 +248,8 @@ The [end-to-end suite](../../tests/e2e/) (WordPress + WooCommerce + MariaDB in D
    curl -sI "https://yourstore.com/shop/category/old-product/?gclid=TEST" | grep -iE '^(HTTP|location|cache-control|x-redirect-by)'
    ```
 
-   Expect `302` / `301`, a category `Location` with `gclid=TEST`, and `Cache-Control: private`. Repeat the request: Cloudflare must not answer with `cf-cache-status: HIT`.
+   Expect `302` / `301`, a category `Location` with `gclid=TEST`, and `Cache-Control: private`. Repeat the request: Cloudflare must not answer with `cf-cache-status: HIT`. Do the same for a deleted category URL (`/product-category/parent/deleted-subcategory/`): expect `301` to the parent.
+   - If CDN or server rules already redirect deleted categories, remove them after this check: they would keep hiding a category that is created again.
 5. Open the destination in a browser with Google Tag Assistant / Meta Pixel Helper: the notice appears once, the category's normal page view fires once, and nothing else.
 6. Optional: import the Search Console "Not found" export as *uncertain*, and old product feeds as *confirmed*, via **Import** (Dry run first).
 7. After a week, review **Áttekintés**:
@@ -231,6 +261,8 @@ The [end-to-end suite](../../tests/e2e/) (WordPress + WooCommerce + MariaDB in D
 - **Mistyped or made-up slugs.** The heuristic cannot distinguish them from deleted products under the same category (hence the `302` default).
 - **Products deleted before activation** are only recognised through the heuristic or an import. Their exact original category chain is unknown if their category was renamed: the heuristic then falls back to the deepest unchanged parent, or a `404`.
 - **No prefix rules.** Whole removed category trees (e.g. a discontinued product line) have no relevant destination and answer `404` / `410`. Use a CDN rule for such prefixes if you have an alternative page.
+- **Renamed categories go to the parent.** A deleted category URL cannot know its successor; for a rename, add an administrator redirect to the new category URL.
+- **Category URLs that WordPress does not answer with `404` are out of scope.** WordPress resolves hierarchical category URLs by their last slug, so a wrong parent path ending in a live slug (e.g. `/product-category/old-parent/chairs/`) is served as that category with its canonical tag. Use a CDN or server redirect for such paths.
 - **The purchasable check samples products.** It looks at up to 10 priced, visible products per category. A category where all of those are blocked by a plugin, while others would qualify, is treated as empty.
 - **Brief stale destinations.** With a persistent object cache, a destination can be up to a few seconds stale while another request recomputes it.
 - **Statistics are sampled estimates**, not unique visitors.
